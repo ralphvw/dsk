@@ -5,6 +5,7 @@
 #include "core/arena.h"
 #include "core/utf8.h"
 #include "loop/loop.h"
+#include "render/markdown.h"
 #include "term/input.h"
 #include "term/term.h"
 #include "ui/editor.h"
@@ -44,9 +45,12 @@ typedef struct {
     bool live; /* still streaming */
     bool interrupted;
     char status[80]; /* transient state such as a pending retry */
+    rdoc md;         /* assistant: the answer laid out as markdown, cached */
+    size_t md_len;   /* the text length and width it was laid out for */
+    int md_width;
 } entry;
 
-typedef enum { LINE_TEXT, LINE_SHIMMER } line_kind;
+typedef enum { LINE_TEXT, LINE_RICH, LINE_SHIMMER } line_kind;
 
 /* A laid-out transcript row, rebuilt every frame. */
 typedef struct {
@@ -58,6 +62,8 @@ typedef struct {
     uint64_t since;
     str mark; /* drawn in the left margin, like the › before a prompt */
     style mark_st;
+    const rdoc *doc; /* LINE_RICH: which line of which document */
+    uint32_t line;
 } row;
 
 typedef struct {
@@ -278,7 +284,17 @@ static void layout_reasoning(app *a, const entry *e, int x, int width, style st)
     }
 }
 
-static void layout_entry(app *a, const entry *e, int width, uint64_t now) {
+/* Lay the answer out as markdown, reusing the last layout unless text or width changed. */
+static const rdoc *entry_markdown(entry *e, int width) {
+    if (e->md_len != e->text.len || e->md_width != width || !e->md.nlines) {
+        md_render(buf_str(&e->text), width, &e->md);
+        e->md_len = e->text.len;
+        e->md_width = width;
+    }
+    return &e->md;
+}
+
+static void layout_entry(app *a, entry *e, int width, uint64_t now) {
     double k = ease_out_cubic(anim_progress(now, e->born, FADE_IN_MS));
     int x = MARGIN + 2;
     switch (e->kind) {
@@ -308,8 +324,10 @@ static void layout_entry(app *a, const entry *e, int width, uint64_t now) {
         }
         if (words) {
             if (e->reasoning.len) add_row(a, (row){.text = S(""), .x = x});
-            add_wrapped(a, buf_str(&e->text), STYLE_FG(THEME_TEXT), x, width);
-            if (e->live) a->rows[a->nrows - 1].cursor = true;
+            const rdoc *doc = entry_markdown(e, width);
+            for (size_t i = 0; i < doc->nlines; i++)
+                add_row(a, (row){.kind = LINE_RICH, .doc = doc, .line = (uint32_t)i, .x = x});
+            if (e->live && doc->nlines) a->rows[a->nrows - 1].cursor = true;
         }
         if (e->interrupted) add_row(a, (row){.text = S("interrupted"), .st = dim, .x = x});
         if (!e->live && e->status[0])
@@ -399,12 +417,14 @@ static void draw_transcript(app *a, int height, uint64_t now) {
         const row *r = &a->rows[i];
         int y = i - first;
         if (r->mark.n) screen_text(&a->scr, MARGIN, y, r->mark, r->mark_st, r->x);
-        if (r->kind == LINE_SHIMMER) {
+        int end = r->x, max_x = a->scr.cols - MARGIN;
+        if (r->kind == LINE_SHIMMER)
             draw_shimmer(a, r, y, now);
-        } else {
-            int end = screen_text(&a->scr, r->x, y, r->text, r->st, a->scr.cols - MARGIN);
-            if (r->cursor) screen_put(&a->scr, end, y, S("▍"), 1, STYLE_FG(THEME_ACCENT));
-        }
+        else if (r->kind == LINE_RICH)
+            end = rdoc_draw_line(r->doc, r->line, &a->scr, r->x, y, max_x);
+        else
+            end = screen_text(&a->scr, r->x, y, r->text, r->st, max_x);
+        if (r->cursor) screen_put(&a->scr, end, y, S("▍"), 1, STYLE_FG(THEME_ACCENT));
     }
     if (a->scroll > 0)
         screen_put(&a->scr, a->scr.cols - MARGIN - 1, height - 1, S("↓"), 1,
@@ -715,6 +735,7 @@ int app_run(const app_options *opts) {
     for (size_t i = 0; i < a.nentries; i++) {
         buf_free(&a.entries[i].text);
         buf_free(&a.entries[i].reasoning);
+        rdoc_free(&a.entries[i].md);
     }
     free(a.entries);
     free(a.rows);

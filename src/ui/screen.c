@@ -152,11 +152,8 @@ static void set_style(buf *out, style *cur, style want, bool truecolor) {
     static const struct {
         uint8_t bit;
         const char *code;
-    } attrs[] = {{ATTR_BOLD, "1"},
-                 {ATTR_DIM, "2"},
-                 {ATTR_ITALIC, "3"},
-                 {ATTR_UNDERLINE, "4"},
-                 {ATTR_REVERSE, "7"}};
+    } attrs[] = {{ATTR_BOLD, "1"},      {ATTR_DIM, "2"},     {ATTR_ITALIC, "3"},
+                 {ATTR_UNDERLINE, "4"}, {ATTR_REVERSE, "7"}, {ATTR_STRIKE, "9"}};
     bool first = true;
     buf_puts(out, "\x1b[");
     if (cur->attr & ~want.attr) { /* attributes can only be dropped by a reset */

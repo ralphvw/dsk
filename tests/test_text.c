@@ -23,6 +23,11 @@ static void wraps_at_spaces(void) {
     CHECK_WRAP("hello world", 11, "hello world");
     CHECK_WRAP("ab cd ef", 5, "ab cd|ef");
     CHECK_WRAP("a  b", 1, "a|b");
+    /* a zero-width glyph after a space at the edge must not drag the space along */
+    CHECK_WRAP("hello \x01", 5, "hello|\x01");
+    CHECK_WRAP("hello \xcc\x81x", 5, "hello|x"); /* the mark goes with its space */
+    CHECK_WRAP("hello \xcc\x81", 5, "hello");
+    CHECK_WRAP("hello \xcc\x81\nab", 5, "hello|ab");
 }
 
 static void splits_long_words(void) {

@@ -66,6 +66,10 @@ lib_src = core_src + files(
   'src/loop/loop.c',
   'src/net/http.c',
   'src/net/sse.c',
+  'src/render/highlight.c',
+  'src/render/markdown.c',
+  'src/render/math.c',
+  'src/render/rich.c',
   'src/term/input.c',
   'src/term/term.c',
   'src/ui/anim.c',
@@ -99,7 +103,12 @@ executable('whale-preview', 'tools/whale_preview.c',
   c_args: warnings,
 )
 
-foreach t : ['core', 'input', 'editor', 'text', 'loop', 'screen', 'sse', 'api']
+executable('md-preview', 'tools/md_preview.c',
+  dependencies: dsk_dep,
+  c_args: warnings,
+)
+
+foreach t : ['core', 'input', 'editor', 'text', 'loop', 'screen', 'sse', 'api', 'markdown']
   test(t, executable('test_' + t, 'tests/test_' + t + '.c',
     dependencies: dsk_dep,
     c_args: warnings,
@@ -122,6 +131,16 @@ if get_option('fuzz')
     'fuzz/fuzz_input.c', 'src/term/input.c', core_src,
     include_directories: [src_inc, third_party_inc],
     link_with: third_party_lib,
+    c_args: warnings + fuzz_args,
+    link_args: fuzz_args,
+  )
+  executable('fuzz_markdown',
+    'fuzz/fuzz_markdown.c', 'src/render/markdown.c', 'src/render/highlight.c',
+    'src/render/math.c', 'src/render/rich.c', 'src/ui/text.c', 'src/ui/screen.c',
+    'src/ui/anim.c', core_src,
+    include_directories: [src_inc, third_party_inc],
+    link_with: third_party_lib,
+    dependencies: m_dep,
     c_args: warnings + fuzz_args,
     link_args: fuzz_args,
   )

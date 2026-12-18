@@ -5,7 +5,14 @@
 #include "core/str.h"
 #include "ui/anim.h"
 
-enum { ATTR_BOLD = 1, ATTR_DIM = 2, ATTR_ITALIC = 4, ATTR_UNDERLINE = 8, ATTR_REVERSE = 16 };
+enum {
+    ATTR_BOLD = 1,
+    ATTR_DIM = 2,
+    ATTR_ITALIC = 4,
+    ATTR_UNDERLINE = 8,
+    ATTR_REVERSE = 16,
+    ATTR_STRIKE = 32,
+};
 
 typedef struct {
     uint32_t fg, bg;
