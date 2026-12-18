@@ -1,0 +1,53 @@
+#ifndef FATHOM_UI_SCREEN_H
+#define FATHOM_UI_SCREEN_H
+
+#include "core/buf.h"
+#include "core/str.h"
+#include "ui/anim.h"
+
+enum { ATTR_BOLD = 1, ATTR_DIM = 2, ATTR_ITALIC = 4, ATTR_UNDERLINE = 8, ATTR_REVERSE = 16 };
+
+typedef struct {
+    uint32_t fg, bg;
+    uint8_t attr;
+} style;
+
+#define STYLE_DEFAULT ((style){COLOR_DEFAULT, COLOR_DEFAULT, 0})
+#define STYLE_FG(c)   ((style){(c), COLOR_DEFAULT, 0})
+
+/* One terminal cell: a grapheme cluster. A wide cluster is followed by a width-0 cell. */
+typedef struct {
+    char ch[15];
+    uint8_t len;
+    uint8_t width;
+    style st;
+} cell;
+
+/*
+ * Double-buffered cell grid. Draw a whole frame into the back buffer, then
+ * screen_flush() writes only the cells that changed since the last frame.
+ */
+typedef struct {
+    int cols, rows;
+    cell *front, *back;
+    bool truecolor;
+    bool full_redraw;
+    int cursor_x, cursor_y;
+    bool cursor_visible;
+} screen;
+
+void screen_init(screen *s, int cols, int rows, bool truecolor);
+void screen_free(screen *s);
+void screen_resize(screen *s, int cols, int rows);
+void screen_invalidate(screen *s);
+
+void screen_clear(screen *s);
+void screen_put(screen *s, int x, int y, str grapheme, int width, style st);
+/* Draw text on one row, clipped at `max_x` (exclusive). Returns the x after the text. */
+int screen_text(screen *s, int x, int y, str text, style st, int max_x);
+void screen_set_cursor(screen *s, int x, int y, bool visible);
+
+/* Append the escape sequences for this frame to `out` and swap buffers. */
+void screen_flush(screen *s, buf *out);
+
+#endif

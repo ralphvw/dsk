@@ -1,0 +1,61 @@
+#include "test.h"
+#include "ui/screen.h"
+
+static bool contains(const buf *b, const char *needle) {
+    return b->data && strstr(b->data, needle) != NULL;
+}
+
+static void only_changes_are_written(void) {
+    screen s;
+    screen_init(&s, 10, 2, true);
+    buf out = {0};
+    screen_clear(&s);
+    screen_text(&s, 0, 0, S("hello"), STYLE_DEFAULT, 10);
+    screen_flush(&s, &out);
+    CHECK(contains(&out, "hello"));
+
+    buf_clear(&out);
+    screen_clear(&s);
+    screen_text(&s, 0, 0, S("help"), STYLE_DEFAULT, 10);
+    screen_flush(&s, &out);
+    CHECK(!contains(&out, "hel"));        /* unchanged prefix is skipped */
+    CHECK(contains(&out, "\x1b[1;4Hp ")); /* jump to the change, erase the stale 'o' */
+    buf_free(&out);
+    screen_free(&s);
+}
+
+static void wide_cells_keep_invariant(void) {
+    screen s;
+    screen_init(&s, 6, 1, true);
+    screen_clear(&s);
+    CHECK_EQ(screen_text(&s, 0, 0, S("日本"), STYLE_DEFAULT, 6), 4);
+    CHECK_EQ(s.back[1].width, 0);
+    screen_put(&s, 1, 0, S("x"), 1, STYLE_DEFAULT); /* lands on a continuation */
+    CHECK_EQ(s.back[0].width, 1);
+    CHECK(s.back[0].ch[0] == ' ');
+    CHECK(s.back[1].ch[0] == 'x');
+    screen_put(&s, 5, 0, S("日"), 2, STYLE_DEFAULT); /* no room at the edge */
+    CHECK_EQ(s.back[5].width, 1);
+    CHECK_EQ(screen_text(&s, 4, 0, S("ab日"), STYLE_DEFAULT, 6), 6);
+    screen_free(&s);
+}
+
+static void colors_fall_back_to_256(void) {
+    screen s;
+    screen_init(&s, 4, 1, false);
+    buf out = {0};
+    screen_clear(&s);
+    screen_text(&s, 0, 0, S("a"), STYLE_FG(RGB(0x0A, 0x84, 0xFF)), 4);
+    screen_flush(&s, &out);
+    CHECK(contains(&out, "38;5;"));
+    CHECK(!contains(&out, "38;2;"));
+    buf_free(&out);
+    screen_free(&s);
+}
+
+int main(void) {
+    RUN(only_changes_are_written);
+    RUN(wide_cells_keep_invariant);
+    RUN(colors_fall_back_to_256);
+    return TEST_EXIT();
+}
