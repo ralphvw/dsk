@@ -33,7 +33,7 @@ typedef enum {
 
 enum { MOD_SHIFT = 1, MOD_ALT = 2, MOD_CTRL = 4, MOD_SUPER = 8 };
 
-typedef enum { INPUT_KEY, INPUT_PASTE } input_kind;
+typedef enum { INPUT_KEY, INPUT_PASTE, INPUT_FOCUS_IN, INPUT_FOCUS_OUT } input_kind;
 
 typedef struct {
     input_kind kind;

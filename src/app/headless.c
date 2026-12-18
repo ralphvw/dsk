@@ -1,6 +1,6 @@
 #include "app/headless.h"
 
-#include "api/client.h"
+#include "agent/agent.h"
 #include "api/pricing.h"
 
 #include <signal.h>
@@ -9,19 +9,25 @@
 #include <time.h>
 #include <unistd.h>
 
+/*
+ * One turn without a terminal UI: the answer goes to stdout, everything else
+ * (tool calls, thinking, usage) to stderr, so `dsk -p ... > out.md` stays clean.
+ */
 typedef struct {
     loop *loop;
     const dsk_config *cfg;
-    ds_stream *stream;
+    agent *agent;
     bool verbose;
     bool color; /* stderr is a terminal */
     bool in_reasoning;
     char last_out;
+    ds_usage total;
+    bool have_usage;
     int exit_code;
 } run;
 
-static void err_dim(run *r, str text) {
-    if (r->color) fputs("\x1b[2m", stderr);
+static void err_style(run *r, const char *sgr, str text) {
+    if (r->color) fprintf(stderr, "\x1b[%sm", sgr);
     fwrite(text.p, 1, text.n, stderr);
     if (r->color) fputs("\x1b[0m", stderr);
 }
@@ -32,56 +38,100 @@ static void end_reasoning(run *r) {
     fputs("\n\n", stderr);
 }
 
-static void print_usage(run *r, const ds_usage *u) {
+/* Keep stdout's answer and stderr's notes from running into each other on a terminal. */
+static void end_line(run *r) {
+    if (r->last_out && r->last_out != '\n') {
+        fputc('\n', stdout);
+        r->last_out = '\n';
+    }
+    fflush(stdout);
+}
+
+static void print_usage(run *r) {
+    const ds_usage *u = &r->total;
     double cost = ds_cost(r->cfg->model, u, time(NULL));
     char line[200];
     int n = snprintf(line, sizeof(line), "%ld in (%ld cached) · %ld out (%ld thinking)", u->prompt,
                      u->cache_hit, u->completion, u->reasoning);
     if (cost >= 0.0 && n > 0 && (size_t)n < sizeof(line))
         snprintf(line + n, sizeof(line) - (size_t)n, " · $%.4f", cost);
-    err_dim(r, str_from(line));
+    err_style(r, "2", str_from(line));
     fputc('\n', stderr);
 }
 
-static void on_event(const ds_event *ev, void *ud) {
+static void add_usage(run *r, const ds_usage *u) {
+    r->total.prompt += u->prompt;
+    r->total.completion += u->completion;
+    r->total.cache_hit += u->cache_hit;
+    r->total.cache_miss += u->cache_miss;
+    r->total.reasoning += u->reasoning;
+    r->have_usage = true;
+}
+
+static void on_event(const ag_event *ev, void *ud) {
     run *r = ud;
     switch (ev->kind) {
-    case DS_EV_REASONING:
+    case AG_STEP: break;
+    case AG_REASONING:
         if (r->verbose) {
             r->in_reasoning = true;
-            err_dim(r, ev->text);
+            err_style(r, "2", ev->text);
         }
         break;
-    case DS_EV_CONTENT:
+    case AG_CONTENT:
         end_reasoning(r);
         fwrite(ev->text.p, 1, ev->text.n, stdout);
         fflush(stdout);
-        r->last_out = ev->text.p[ev->text.n - 1];
+        if (ev->text.n) r->last_out = ev->text.p[ev->text.n - 1];
         break;
-    case DS_EV_TOOL_CALL:
-    case DS_EV_USAGE: break;
-    case DS_EV_RETRY:
+    case AG_RETRY:
         end_reasoning(r);
         fprintf(stderr, "dsk: retrying in %.1fs (attempt %d of %d)\n",
                 (double)ev->delay_ms / 1000.0, ev->attempt, ev->max_attempts);
         break;
-    case DS_EV_DONE:
+    case AG_STEP_DONE:
         end_reasoning(r);
-        if (r->last_out && r->last_out != '\n') fputc('\n', stdout);
-        fflush(stdout);
-        if (strcmp(ev->finish_reason, "stop") != 0 && strcmp(ev->finish_reason, "tool_calls") != 0)
+        if (strcmp(ev->finish_reason, "stop") != 0 &&
+            strcmp(ev->finish_reason, "tool_calls") != 0) {
+            end_line(r);
             fprintf(stderr, "dsk: the reply stopped early (%s)\n", ev->finish_reason);
-        if (r->verbose && ev->usage) print_usage(r, ev->usage);
-        r->stream = NULL;
-        loop_stop(r->loop);
+        }
+        if (ev->usage) add_usage(r, ev->usage);
         break;
-    case DS_EV_ERROR:
+    case AG_TOOL: {
+        end_line(r);
+        const tool_plan *p = tool_plan_of(ev->job);
+        err_style(r, "34", S("● "));
+        err_style(r, "1", str_from(p->verb));
+        fputc(' ', stderr);
+        str subject = buf_str(&p->subject);
+        const char *nl = memchr(subject.p, '\n', subject.n);
+        if (nl) subject.n = (size_t)(nl - subject.p);
+        err_style(r, "0", subject);
+        fputc('\n', stderr);
+        break;
+    }
+    case AG_ASK:
+    case AG_TOOL_RUN: break;
+    case AG_TOOL_DONE: {
+        const tool_result *res = tool_result_of(ev->job);
+        err_style(r, res->is_error ? "31" : "2", S("  "));
+        err_style(r, res->is_error ? "31" : "2", buf_str(&res->summary));
+        fputc('\n', stderr);
+        break;
+    }
+    case AG_ERROR:
         end_reasoning(r);
-        if (r->last_out && r->last_out != '\n') fputc('\n', stdout);
-        fflush(stdout);
+        end_line(r);
         fprintf(stderr, "dsk: %.*s\n", (int)ev->text.n, ev->text.p);
         r->exit_code = 1;
-        r->stream = NULL;
+        break;
+    case AG_DONE:
+        end_reasoning(r);
+        end_line(r);
+        if (ev->reason == AG_END_LIMIT)
+            fputs("dsk: stopped after too many tool rounds in one turn\n", stderr);
+        if (r->verbose && r->have_usage) print_usage(r);
         loop_stop(r->loop);
         break;
     }
@@ -90,9 +140,8 @@ static void on_event(const ds_event *ev, void *ud) {
 static void on_interrupt(loop *l, int signo, void *ud) {
     UNUSED(signo);
     run *r = ud;
-    ds_cancel(r->stream);
-    r->stream = NULL;
     r->exit_code = 130;
+    agent_cancel(r->agent);
     loop_stop(l);
 }
 
@@ -104,7 +153,7 @@ static bool read_all(FILE *f, buf *out) {
     return !ferror(f);
 }
 
-int headless_run(const dsk_config *cfg, const char *prompt, bool verbose) {
+int headless_run(const dsk_config *cfg, const char *prompt, const headless_options *opts) {
     if (!cfg->api_key) {
         fputs("dsk: set DEEPSEEK_API_KEY to your DeepSeek API key\n", stderr);
         return 1;
@@ -125,19 +174,25 @@ int headless_run(const dsk_config *cfg, const char *prompt, bool verbose) {
         return 2;
     }
 
-    run r = {.cfg = cfg, .verbose = verbose, .color = isatty(STDERR_FILENO)};
+    run r = {.cfg = cfg, .verbose = opts->verbose, .color = isatty(STDERR_FILENO)};
     r.loop = loop_new();
     ds_client *client = ds_client_new(r.loop, &(ds_config){cfg->api_key, cfg->base_url, 0, 0});
-    ds_message msg = ds_message_text(DS_USER, buf_str(&text));
-    ds_params params = config_params(cfg);
+    agent_config ac = {
+        .loop = r.loop,
+        .client = client,
+        .params = config_params(cfg),
+        .cwd = ".",
+        .policy = opts->yes ? AG_AUTO_ALLOW : AG_AUTO_DENY,
+    };
+    r.agent = agent_new(&ac, on_event, &r);
     loop_on_signal(r.loop, SIGINT, on_interrupt, &r);
     loop_on_signal(r.loop, SIGTERM, on_interrupt, &r);
-    r.stream = ds_chat(client, &params, &msg, 1, on_event, &r);
+    agent_send(r.agent, buf_str(&text));
     loop_run(r.loop);
 
+    agent_free(r.agent);
     ds_client_free(client);
     loop_free(r.loop);
-    ds_message_free(&msg);
     buf_free(&text);
     return r.exit_code;
 }

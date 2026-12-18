@@ -342,7 +342,9 @@ size_t highlight(str lang, str code, hl_run **runs) {
     run_list out = {0};
     const lang_def *L = find_lang(lang);
     bool shell = L && L == find_lang(S("sh"));
-    if (is_diff(lang) || (!lang.n && looks_like_diff(code)))
+    if (str_eq(lang, S("output")))
+        push(&out, 0, code.n, HL_OUTPUT);
+    else if (is_diff(lang) || (!lang.n && looks_like_diff(code)))
         lex_diff(code, &out);
     else if (is_console(lang) || (shell && starts_with_prompt(code, first_content_line(code))))
         lex_console(code, &out);

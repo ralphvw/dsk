@@ -48,6 +48,12 @@ void screen_clear(screen *s) {
     s->cursor_visible = false;
 }
 
+bool screen_blank(const screen *s, int x, int y) {
+    if (x < 0 || y < 0 || x >= s->cols || y >= s->rows) return false;
+    const cell *c = &s->back[(size_t)y * (size_t)s->cols + (size_t)x];
+    return c->len == 1 && c->ch[0] == ' ' && c->width == 1 && c->st.bg == COLOR_DEFAULT;
+}
+
 static void blank_at(cell *c) {
     style st = c->st;
     *c = BLANK;
@@ -193,7 +199,7 @@ void screen_flush(screen *s, buf *out) {
     }
     buf_puts(out, "\x1b[0m");
     if (s->cursor_visible)
-        buf_printf(out, "\x1b[%d;%dH\x1b[6 q\x1b[?25h", s->cursor_y + 1, s->cursor_x + 1);
+        buf_printf(out, "\x1b[%d;%dH\x1b[?25h", s->cursor_y + 1, s->cursor_x + 1);
     buf_puts(out, "\x1b[?2026l");
     cell *t = s->front;
     s->front = s->back;

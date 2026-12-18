@@ -13,11 +13,13 @@ static void usage(FILE *f) {
           "  -m, --model NAME    deepseek-flash (default) or deepseek-v4-pro\n"
           "      --effort LEVEL  reasoning effort: low, high or max\n"
           "      --no-think      answer without thinking first\n"
+          "  -y, --yes           with -p: allow edits and commands without asking\n"
           "  -v, --verbose       with -p: show thinking and token usage on stderr\n"
           "      --keys          show how key presses decode, for debugging terminals\n"
           "      --version       print the version\n"
           "\n"
-          "environment: DEEPSEEK_API_KEY (required), DEEPSEEK_BASE_URL, DSK_MODEL\n",
+          "environment: DEEPSEEK_API_KEY (required), DEEPSEEK_BASE_URL, DSK_MODEL,\n"
+          "             DSK_REDUCE_MOTION (calmer screen)\n",
           f);
 }
 
@@ -30,7 +32,7 @@ int main(int argc, char **argv) {
     config_load(&cfg);
     app_options opts = {0};
     const char *prompt = NULL;
-    bool verbose = false;
+    headless_options hopts = {0};
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
@@ -44,7 +46,9 @@ int main(int argc, char **argv) {
         } else if (is(a, NULL, "--no-think")) {
             cfg.thinking = DS_THINK_OFF;
         } else if (is(a, "-v", "--verbose")) {
-            verbose = true;
+            hopts.verbose = true;
+        } else if (is(a, "-y", "--yes")) {
+            hopts.yes = true;
         } else if (is(a, NULL, "--keys")) {
             opts.debug_keys = true;
         } else if (is(a, NULL, "--version")) {
@@ -60,7 +64,7 @@ int main(int argc, char **argv) {
         }
     }
     if (!prompt && !isatty(STDIN_FILENO)) prompt = "-"; /* echo hi | dsk */
-    if (prompt) return headless_run(&cfg, prompt, verbose);
+    if (prompt) return headless_run(&cfg, prompt, &hopts);
     opts.config = &cfg;
     return app_run(&opts);
 }

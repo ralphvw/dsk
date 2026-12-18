@@ -1,70 +1,34 @@
 #include "app/app.h"
 
-#include "api/client.h"
+#include "agent/agent.h"
 #include "api/pricing.h"
-#include "core/arena.h"
+#include "app/pulse.h"
+#include "app/transcript.h"
 #include "core/utf8.h"
 #include "loop/loop.h"
-#include "render/markdown.h"
 #include "term/input.h"
 #include "term/term.h"
 #include "ui/editor.h"
 #include "ui/screen.h"
-#include "ui/text.h"
 #include "ui/theme.h"
 #include "ui/whale.h"
 
 #include <errno.h>
 #include <math.h>
 #include <signal.h>
-#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
 
-#define ESC_TIMEOUT_MS  25
-#define FRAME_FAST_MS   16 /* while something is moving quickly */
-#define FRAME_CALM_MS   33 /* ambient motion only */
-#define FADE_IN_MS      320
-#define SPLASH_IN_MS    1100
-#define SPLASH_OUT_MS   520
-#define MARGIN          2
-#define REASONING_LINES 3 /* how much live chain of thought to show */
-
-typedef enum { ENTRY_USER, ENTRY_ASSISTANT, ENTRY_NOTE, ENTRY_ERROR } entry_kind;
-
-/* One block in the transcript. */
-typedef struct {
-    entry_kind kind;
-    buf text;      /* the message, answer, note or error */
-    buf reasoning; /* assistant: chain of thought */
-    uint64_t born;
-    uint64_t think_start, think_end;
-    bool live; /* still streaming */
-    bool interrupted;
-    char status[80]; /* transient state such as a pending retry */
-    rdoc md;         /* assistant: the answer laid out as markdown, cached */
-    size_t md_len;   /* the text length and width it was laid out for */
-    int md_width;
-} entry;
-
-typedef enum { LINE_TEXT, LINE_RICH, LINE_SHIMMER } line_kind;
-
-/* A laid-out transcript row, rebuilt every frame. */
-typedef struct {
-    line_kind kind;
-    str text;
-    style st;
-    int x;
-    bool cursor; /* draw the streaming caret after the text */
-    uint64_t since;
-    str mark; /* drawn in the left margin, like the › before a prompt */
-    style mark_st;
-    const rdoc *doc; /* LINE_RICH: which line of which document */
-    uint32_t line;
-} row;
+#define ESC_TIMEOUT_MS   25
+#define FRAME_FAST_MS    16 /* something is moving quickly */
+#define FRAME_CALM_MS    33 /* steady motion: thinking, a working tool */
+#define FRAME_AMBIENT_MS 50 /* only the background pulse */
+#define SPLASH_IN_MS     1100
+#define SPLASH_OUT_MS    520
+#define MARGIN           UI_MARGIN
 
 typedef struct {
     loop *loop;
@@ -72,9 +36,11 @@ typedef struct {
     input_decoder in;
     editor ed;
     buf out;
-    arena frame;
     app_options opts;
     const dsk_config *cfg;
+    transcript tr;
+    pulse pulse;
+    bool focused;
 
     uint64_t t0;
     uint64_t last_frame;
@@ -82,23 +48,17 @@ typedef struct {
     loop_timer_id frame_timer;
     loop_timer_id esc_timer;
 
-    entry *entries;
-    size_t nentries, capentries;
-    row *rows;
-    size_t nrows, caprows;
-    int scroll; /* rows scrolled up from the bottom */
-    int page;   /* visible transcript height, for paging */
-
     ds_client *api;
-    ds_stream *stream;
-    size_t live; /* index of the streaming entry */
-    ds_message *history;
-    size_t nhistory, caphistory;
+    agent *agent;
+    size_t live; /* the assistant entry being streamed, or SIZE_MAX */
+    size_t tool; /* the tool entry being worked on, or SIZE_MAX */
     ds_usage last_usage;
     bool have_usage;
-    double spent; /* USD this session */
+    double spent;  /* USD this session */
+    bool declined; /* the user said no: invite them to say what instead */
 
-    uint64_t splash_out; /* when the splash began leaving; 0 while it stays */
+    uint64_t splash_out;    /* when the splash began leaving; 0 while it stays */
+    int splash_x, splash_y; /* the whale's middle, where its pings start */
     int input_scroll;
 
     char keylog[32][64];
@@ -110,12 +70,21 @@ static void on_esc_timeout(loop *l, void *ud);
 
 /* ---- state helpers ------------------------------------------------------ */
 
-static entry *live_entry(app *a) {
-    return a->stream ? &a->entries[a->live] : NULL;
+static bool busy(const app *a) {
+    return a->agent && agent_busy(a->agent);
 }
 
-static bool waiting_for_words(const app *a) {
-    return a->stream && a->entries[a->live].text.len == 0;
+static entry *live_entry(app *a) {
+    return a->live < a->tr.n ? &a->tr.entries[a->live] : NULL;
+}
+
+static entry *tool_entry(app *a) {
+    return a->tool < a->tr.n ? &a->tr.entries[a->tool] : NULL;
+}
+
+static bool waiting_for_words(app *a) {
+    entry *e = live_entry(a);
+    return e && e->live && !e->text.len;
 }
 
 static double splash_alpha(const app *a, uint64_t now) {
@@ -128,221 +97,165 @@ static bool splash_gone(const app *a, uint64_t now) {
     return a->splash_out && now >= a->splash_out + SPLASH_OUT_MS;
 }
 
-/* Something is mid-transition and wants 60fps. */
-static bool moving_fast(const app *a, uint64_t now) {
-    if (now < a->t0 + SPLASH_IN_MS + 900) return true;
-    if (a->splash_out && !splash_gone(a, now)) return true;
-    if (a->nentries && now < a->entries[a->nentries - 1].born + FADE_IN_MS) return true;
-    return waiting_for_words(a);
+static bool ambient(const app *a) {
+    return a->cfg->motion && a->focused && !a->opts.debug_keys;
 }
 
-static bool animating(const app *a, uint64_t now) {
-    if (a->opts.debug_keys) return false;
-    return !splash_gone(a, now) || moving_fast(a, now);
+/* How soon the next frame is wanted, or 0 for not until something happens. */
+static uint64_t frame_interval(app *a, uint64_t now) {
+    if (a->opts.debug_keys) return 0;
+    bool intro = now < a->t0 + SPLASH_IN_MS + 900;
+    bool leaving = a->splash_out && !splash_gone(a, now);
+    if (intro || leaving || transcript_fading(&a->tr, now) || waiting_for_words(a))
+        return FRAME_FAST_MS;
+    entry *t = tool_entry(a);
+    if (t && t->tstate == TOOL_RUNNING) return FRAME_CALM_MS;
+    if (!splash_gone(a, now)) return FRAME_CALM_MS; /* the whale swims */
+    return ambient(a) ? FRAME_AMBIENT_MS : 0;
 }
 
-static entry *add_entry(app *a, entry_kind kind, str text) {
-    ARRAY_GROW(a->entries, a->capentries, a->nentries + 1);
-    entry *e = &a->entries[a->nentries++];
-    *e = (entry){.kind = kind, .born = loop_now()};
-    buf_append_str(&e->text, text);
-    a->scroll = 0;
-    return e;
+static void leave_splash(app *a) {
+    if (!a->splash_out) a->splash_out = loop_now();
 }
 
-static void push_history(app *a, ds_message m) {
-    ARRAY_GROW(a->history, a->caphistory, a->nhistory + 1);
-    a->history[a->nhistory++] = m;
+/* ---- agent events ---------------------------------------------------------- */
+
+static void add_usage(app *a, const ds_usage *u) {
+    a->last_usage = *u;
+    a->have_usage = true;
+    double cost = ds_cost(a->cfg->model, u, time(NULL));
+    if (cost > 0) a->spent += cost;
 }
 
-static void pop_history(app *a) {
-    if (a->nhistory) ds_message_free(&a->history[--a->nhistory]);
+static const char *question_for(const tool_plan *p) {
+    if (!strcmp(p->verb, "Run")) return "Run this command?";
+    if (!strcmp(p->verb, "Edit")) return "Make this edit?";
+    if (!strcmp(p->verb, "Write")) return "Replace this file?";
+    if (!strcmp(p->verb, "Create")) return "Create this file?";
+    return "Allow access outside the project?";
 }
 
-/* ---- API events ----------------------------------------------------------- */
+static void open_prompt(app *a, const tool_plan *p) {
+    ask_prompt *q = &a->tr.ask;
+    *q = (ask_prompt){.active = true, .entry = a->tool};
+    snprintf(q->question, sizeof(q->question), "%s", question_for(p));
+    snprintf(q->options[q->count++], sizeof(q->options[0]), "Yes");
+    if (p->allow_label.len)
+        snprintf(q->options[q->count++], sizeof(q->options[0]), "Yes, and don't ask again for %s",
+                 p->allow_label.data);
+    snprintf(q->options[q->count++], sizeof(q->options[0]), "No, and tell dsk what to do instead");
+}
 
-static void on_api_event(const ds_event *ev, void *ud) {
+static void on_agent(const ag_event *ev, void *ud) {
     app *a = ud;
-    entry *e = &a->entries[a->live];
     uint64_t now = loop_now();
+    entry *e = live_entry(a);
     switch (ev->kind) {
-    case DS_EV_REASONING:
+    case AG_STEP:
+        e = transcript_add(&a->tr, ENTRY_ASSISTANT, S(""), now);
+        e->live = true;
+        e->think_start = now;
+        a->live = a->tr.n - 1;
+        break;
+    case AG_REASONING:
+        if (!e) break;
         buf_append_str(&e->reasoning, ev->text);
         e->status[0] = '\0';
         break;
-    case DS_EV_CONTENT:
+    case AG_CONTENT:
+        if (!e) break;
         if (!e->think_end) e->think_end = now;
         buf_append_str(&e->text, ev->text);
         e->status[0] = '\0';
         break;
-    case DS_EV_RETRY:
-        snprintf(e->status, sizeof(e->status), "reconnecting in %.0fs · %d of %d",
-                 ceil((double)ev->delay_ms / 1000.0), ev->attempt, ev->max_attempts);
+    case AG_RETRY:
+        if (e)
+            snprintf(e->status, sizeof(e->status), "reconnecting in %.0fs · %d of %d",
+                     ceil((double)ev->delay_ms / 1000.0), ev->attempt, ev->max_attempts);
         break;
-    case DS_EV_TOOL_CALL:
-    case DS_EV_USAGE: break;
-    case DS_EV_DONE:
-        a->stream = NULL;
+    case AG_STEP_DONE:
+        if (ev->usage) add_usage(a, ev->usage);
+        if (!e) break;
         e->live = false;
         if (!e->think_end) e->think_end = now;
-        push_history(a, ds_message_clone(ev->message));
-        if (ev->usage) {
-            a->last_usage = *ev->usage;
-            a->have_usage = true;
-            double cost = ds_cost(a->cfg->model, ev->usage, time(NULL));
-            if (cost > 0) a->spent += cost;
-        }
         if (strcmp(ev->finish_reason, "stop") != 0 && strcmp(ev->finish_reason, "tool_calls") != 0)
             snprintf(e->status, sizeof(e->status), "stopped early: %s", ev->finish_reason);
+        if (!e->text.len && !e->reasoning.len && !e->status[0] && a->live == a->tr.n - 1)
+            transcript_drop_last(&a->tr); /* a silent step straight to tools */
+        a->live = SIZE_MAX;
         break;
-    case DS_EV_ERROR:
-        a->stream = NULL;
-        e->live = false;
-        e->status[0] = '\0';
-        if (!e->think_end) e->think_end = now;
-        pop_history(a); /* forget the unanswered prompt so the next one starts clean */
-        if (!e->text.len && !e->reasoning.len) {
-            e->kind = ENTRY_ERROR;
+    case AG_TOOL: {
+        const tool_plan *p = tool_plan_of(ev->job);
+        entry *t = transcript_add(&a->tr, ENTRY_TOOL, S(""), now);
+        snprintf(t->verb, sizeof(t->verb), "%s", p->verb);
+        buf_append_str(&t->subject, buf_str(&p->subject));
+        t->tstate = TOOL_PLANNED;
+        a->tool = a->tr.n - 1;
+        break;
+    }
+    case AG_ASK: {
+        entry *t = tool_entry(a);
+        const tool_plan *p = tool_plan_of(ev->job);
+        if (!t) break;
+        t->tstate = TOOL_ASKING;
+        /* the command is already in the header line; only show it again if it's long */
+        bool same = !strcmp(p->verb, "Run") && !memchr(p->preview.data, '\n', p->preview.len);
+        entry_set_detail(t, same ? TOOL_SHOW_NONE : p->show, buf_str(&p->preview), p->lang);
+        open_prompt(a, p);
+        a->tr.scroll = 0;
+        break;
+    }
+    case AG_TOOL_RUN: {
+        entry *t = tool_entry(a);
+        a->tr.ask.active = false;
+        if (!t) break;
+        t->tstate = TOOL_RUNNING;
+        t->tool_start = now;
+        entry_set_detail(t, TOOL_SHOW_NONE, S(""), NULL);
+        break;
+    }
+    case AG_TOOL_DONE: {
+        entry *t = tool_entry(a);
+        a->tr.ask.active = false;
+        if (!t) break;
+        const tool_result *r = tool_result_of(ev->job);
+        t->tool_end = now;
+        bool refused = t->tstate != TOOL_RUNNING && r->is_error; /* never ran */
+        t->tstate = refused ? TOOL_DECLINED : r->is_error ? TOOL_FAILED : TOOL_DONE;
+        if (t->tstate == TOOL_FAILED && !r->summary.len) buf_puts(&t->text, "failed");
+        buf_append_str(&t->text, buf_str(&r->summary));
+        entry_set_detail(t, refused ? TOOL_SHOW_NONE : r->show, buf_str(&r->detail), r->lang);
+        a->tool = SIZE_MAX;
+        break;
+    }
+    case AG_ERROR:
+        if (e && e->live && !e->text.len && !e->reasoning.len) {
+            e->kind = ENTRY_ERROR; /* the reply never came: say why in its place */
+            e->live = false;
             buf_append_str(&e->text, ev->text);
         } else {
-            add_entry(a, ENTRY_ERROR, ev->text);
+            if (e) e->live = false;
+            transcript_add(&a->tr, ENTRY_ERROR, ev->text, now);
         }
+        a->live = SIZE_MAX;
+        break;
+    case AG_DONE:
+        if (e && e->live) { /* stopped mid-reply */
+            e->live = false;
+            e->interrupted = true;
+            e->status[0] = '\0';
+            if (!e->think_end) e->think_end = now;
+        }
+        a->live = a->tool = SIZE_MAX;
+        a->tr.ask.active = false;
+        a->declined = ev->reason == AG_END_DECLINED;
+        if (ev->reason == AG_END_LIMIT)
+            transcript_add(&a->tr, ENTRY_NOTE,
+                           S("Stopped after a long run of tool calls. Say \"go on\" to continue."),
+                           now);
         break;
     }
     request_frame(a, true);
-}
-
-static void start_reply(app *a) {
-    entry *e = add_entry(a, ENTRY_ASSISTANT, S(""));
-    e->live = true;
-    e->think_start = e->born;
-    a->live = a->nentries - 1;
-    ds_params p = config_params(a->cfg);
-    a->stream = ds_chat(a->api, &p, a->history, a->nhistory, on_api_event, a);
-}
-
-static void stop_reply(app *a) {
-    entry *e = live_entry(a);
-    if (!e) return;
-    ds_cancel(a->stream);
-    a->stream = NULL;
-    e->live = false;
-    e->interrupted = true;
-    e->status[0] = '\0';
-    if (!e->think_end) e->think_end = loop_now();
-    if (e->text.len)
-        push_history(a, ds_message_text(DS_ASSISTANT, buf_str(&e->text)));
-    else
-        pop_history(a);
-}
-
-/* ---- layout --------------------------------------------------------------- */
-
-static str frame_printf(app *a, const char *fmt, ...) DSK_PRINTF(2, 3);
-static str frame_printf(app *a, const char *fmt, ...) {
-    va_list ap;
-    va_start(ap, fmt);
-    char tmp[256];
-    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
-    va_end(ap);
-    if (n < 0) return S("");
-    size_t len = MIN((size_t)n, sizeof(tmp) - 1);
-    return str_make(arena_strndup(&a->frame, tmp, len), len);
-}
-
-static row *add_row(app *a, row r) {
-    ARRAY_GROW(a->rows, a->caprows, a->nrows + 1);
-    a->rows[a->nrows] = r;
-    return &a->rows[a->nrows++];
-}
-
-typedef struct {
-    app *a;
-    style st;
-    int x;
-} wrap_ctx;
-
-static void wrap_row(str line, void *ud) {
-    wrap_ctx *w = ud;
-    add_row(w->a, (row){.text = line, .st = w->st, .x = w->x});
-}
-
-static void add_wrapped(app *a, str text, style st, int x, int width) {
-    wrap_ctx w = {a, st, x};
-    text_wrap(text, width, wrap_row, &w);
-}
-
-static void layout_reasoning(app *a, const entry *e, int x, int width, style st) {
-    size_t first = a->nrows;
-    add_wrapped(a, buf_str(&e->reasoning), st, x, width);
-    /* keep only the newest few rows: a window onto the thinking, not a wall */
-    size_t n = a->nrows - first;
-    if (n > REASONING_LINES) {
-        memmove(&a->rows[first], &a->rows[a->nrows - REASONING_LINES],
-                REASONING_LINES * sizeof(row));
-        a->nrows = first + REASONING_LINES;
-    }
-}
-
-/* Lay the answer out as markdown, reusing the last layout unless text or width changed. */
-static const rdoc *entry_markdown(entry *e, int width) {
-    if (e->md_len != e->text.len || e->md_width != width || !e->md.nlines) {
-        md_render(buf_str(&e->text), width, &e->md);
-        e->md_len = e->text.len;
-        e->md_width = width;
-    }
-    return &e->md;
-}
-
-static void layout_entry(app *a, entry *e, int width, uint64_t now) {
-    double k = ease_out_cubic(anim_progress(now, e->born, FADE_IN_MS));
-    int x = MARGIN + 2;
-    switch (e->kind) {
-    case ENTRY_USER: {
-        size_t first = a->nrows;
-        add_wrapped(a, buf_str(&e->text), STYLE_FG(color_mix(THEME_FAINT, THEME_TEXT, k)), x,
-                    width);
-        a->rows[first].mark = S("›");
-        a->rows[first].mark_st = STYLE_FG(color_mix(THEME_FAINT, THEME_TERTIARY, k));
-        break;
-    }
-    case ENTRY_ASSISTANT: {
-        style dim = STYLE_FG(THEME_TERTIARY);
-        bool words = e->text.len > 0;
-        if (e->live && !words) {
-            add_row(a, (row){.kind = LINE_SHIMMER,
-                             .x = x,
-                             .since = e->think_start,
-                             .text = e->status[0] ? str_from(e->status) : S("")});
-            if (e->reasoning.len) layout_reasoning(a, e, x, width, dim);
-        } else if (e->reasoning.len) {
-            double secs = (double)(e->think_end - e->think_start) / 1000.0;
-            add_row(a, (row){.text = secs < 1.0 ? S("thought briefly")
-                                                : frame_printf(a, "thought for %.0fs", secs),
-                             .st = dim,
-                             .x = x});
-        }
-        if (words) {
-            if (e->reasoning.len) add_row(a, (row){.text = S(""), .x = x});
-            const rdoc *doc = entry_markdown(e, width);
-            for (size_t i = 0; i < doc->nlines; i++)
-                add_row(a, (row){.kind = LINE_RICH, .doc = doc, .line = (uint32_t)i, .x = x});
-            if (e->live && doc->nlines) a->rows[a->nrows - 1].cursor = true;
-        }
-        if (e->interrupted) add_row(a, (row){.text = S("interrupted"), .st = dim, .x = x});
-        if (!e->live && e->status[0])
-            add_row(a, (row){.text = str_from(e->status), .st = dim, .x = x});
-        break;
-    }
-    case ENTRY_NOTE:
-        add_wrapped(a, buf_str(&e->text), STYLE_FG(color_mix(THEME_FAINT, THEME_SECONDARY, k)), x,
-                    width);
-        break;
-    case ENTRY_ERROR:
-        add_wrapped(a, buf_str(&e->text), STYLE_FG(color_mix(THEME_FAINT, THEME_ERROR, k)), x,
-                    width);
-        break;
-    }
 }
 
 /* ---- drawing -------------------------------------------------------------- */
@@ -370,6 +283,8 @@ static void draw_title(app *a, int y, uint64_t now, double alpha) {
 
 static void draw_splash(app *a, int height, uint64_t now) {
     double alpha = splash_alpha(a, now);
+    a->splash_x = a->scr.cols / 2;
+    a->splash_y = height / 2;
     if (alpha <= 0.0 && a->splash_out) return;
     double t = (double)(now - a->t0) / 1000.0;
     int wcols = MIN(a->scr.cols - 2 * MARGIN, 46);
@@ -381,74 +296,39 @@ static void draw_splash(app *a, int height, uint64_t now) {
         int rise =
             (int)lround((1.0 - ease_out_cubic(anim_progress(now, a->t0, SPLASH_IN_MS))) * 2.0);
         whale_draw(&a->scr, (a->scr.cols - wcols) / 2, top + rise, wcols, wrows, t, alpha);
+        a->splash_y = top + wrows / 2;
         draw_title(a, top + wrows + 1, now, alpha);
     } else if (height >= 3) {
         draw_title(a, height / 2 - 1, now, alpha);
     }
 }
 
-/* "thinking", with a soft highlight sweeping across it. */
-static void draw_shimmer(app *a, const row *r, int y, uint64_t now) {
-    static const char word[] = "thinking";
-    double t = (double)(now - r->since) / 1000.0;
-    double head = fmod(t * 9.0, (double)sizeof(word) + 8.0) - 4.0;
-    int x = r->x;
-    for (int i = 0; i < (int)sizeof(word) - 1; i++) {
-        double d = i - head;
-        uint32_t c = color_mix(THEME_TERTIARY, THEME_ACCENT_HI, exp(-d * d / 3.0));
-        screen_put(&a->scr, x++, y, str_make(&word[i], 1), 1, STYLE_FG(c));
-    }
-    if (r->text.n) screen_text(&a->scr, x + 3, y, r->text, STYLE_FG(THEME_TERTIARY), a->scr.cols);
-}
-
-static void draw_transcript(app *a, int height, uint64_t now) {
-    int width = a->scr.cols - 2 * MARGIN - 2;
-    a->page = height;
-    if (width < 8 || height < 1) return;
-    a->nrows = 0;
-    for (size_t i = 0; i < a->nentries; i++) {
-        if (i) add_row(a, (row){.text = S("")});
-        layout_entry(a, &a->entries[i], width, now);
-    }
-    int total = (int)a->nrows;
-    a->scroll = CLAMP(a->scroll, 0, MAX(0, total - height));
-    int first = total - height - a->scroll; /* top visible row; negative leaves space above */
-    for (int i = MAX(first, 0); i < total; i++) {
-        const row *r = &a->rows[i];
-        int y = i - first;
-        if (r->mark.n) screen_text(&a->scr, MARGIN, y, r->mark, r->mark_st, r->x);
-        int end = r->x, max_x = a->scr.cols - MARGIN;
-        if (r->kind == LINE_SHIMMER)
-            draw_shimmer(a, r, y, now);
-        else if (r->kind == LINE_RICH)
-            end = rdoc_draw_line(r->doc, r->line, &a->scr, r->x, y, max_x);
-        else
-            end = screen_text(&a->scr, r->x, y, r->text, r->st, max_x);
-        if (r->cursor) screen_put(&a->scr, end, y, S("▍"), 1, STYLE_FG(THEME_ACCENT));
-    }
-    if (a->scroll > 0)
-        screen_put(&a->scr, a->scr.cols - MARGIN - 1, height - 1, S("↓"), 1,
-                   STYLE_FG(THEME_ACCENT));
-}
-
-static void draw_hairline(app *a, int y, uint64_t now) {
+static void draw_frame_line(app *a, int y, uint64_t now) {
     int span = a->scr.cols - 2 * MARGIN;
     double k = ease_out_expo(anim_progress(now, a->t0 + 250, 900));
     int half = (int)lround(span / 2.0 * k);
     int mid = MARGIN + span / 2;
-    for (int x = mid - half; x < mid + half; x++)
-        screen_put(&a->scr, x, y, S("─"), 1, STYLE_FG(THEME_HAIRLINE));
+    for (int x = mid - half; x < mid + half; x++) {
+        uint32_t c =
+            a->cfg->motion ? pulse_frame_color(&a->pulse, x, mid, span / 2, now) : THEME_HAIRLINE;
+        screen_put(&a->scr, x, y, S("─"), 1, STYLE_FG(c));
+    }
 }
 
 static void draw_input(app *a, int y) {
     screen *s = &a->scr;
-    screen_put(s, MARGIN, y, S("›"), 1, (style){THEME_ACCENT, COLOR_DEFAULT, ATTR_BOLD});
+    bool asking = a->tr.ask.active;
+    style mark = {asking ? THEME_TERTIARY : THEME_ACCENT, COLOR_DEFAULT, ATTR_BOLD};
+    screen_put(s, MARGIN, y, S("›"), 1, mark);
     int x0 = MARGIN + 2, field = s->cols - x0 - MARGIN;
     if (field < 4) return;
     str text = editor_text(&a->ed);
     if (!text.n) {
-        screen_text(s, x0, y, S("Ask anything"), STYLE_FG(THEME_TERTIARY), x0 + field);
-        screen_set_cursor(s, x0, y, true);
+        str hint = asking        ? S("Choose above")
+                   : a->declined ? S("Tell dsk what to do instead")
+                                 : S("Ask anything");
+        screen_text(s, x0, y, hint, STYLE_FG(THEME_TERTIARY), x0 + field);
+        screen_set_cursor(s, x0, y, !asking);
         return;
     }
     /* horizontal scroll so the cursor stays in view; newlines show as ↵ */
@@ -480,7 +360,7 @@ static void draw_input(app *a, int y) {
         col += w;
         i += k;
     }
-    screen_set_cursor(s, x0 + cur_col - a->input_scroll, y, true);
+    screen_set_cursor(s, x0 + cur_col - a->input_scroll, y, !asking);
 }
 
 static void fmt_tokens(long n, char *out, size_t size) {
@@ -500,7 +380,9 @@ static void draw_status(app *a, int y) {
     if (!a->api) screen_text(s, x, y, S(" · no api key"), STYLE_FG(THEME_ERROR), s->cols);
 
     char right[96];
-    if (a->stream) {
+    if (a->tr.ask.active) {
+        snprintf(right, sizeof(right), "↑↓ choose   ⏎ confirm   esc no");
+    } else if (busy(a)) {
         snprintf(right, sizeof(right), "esc to stop");
     } else if (a->have_usage) {
         char tok[16];
@@ -531,19 +413,28 @@ static void draw_keys(app *a) {
 static void render(app *a) {
     uint64_t now = loop_now();
     screen *s = &a->scr;
-    arena_reset(&a->frame);
     screen_clear(s);
     if (a->opts.debug_keys) {
         draw_keys(a);
-    } else if (s->cols < 32 || s->rows < 8) {
+    } else if (s->cols < 32 || s->rows < 10) {
         draw_centered(s, s->rows / 2, S("make me a little bigger"), STYLE_FG(THEME_TERTIARY));
     } else {
-        int status_y = s->rows - 1, input_y = s->rows - 2, line_y = s->rows - 3;
-        int content = line_y - 1;
+        /* frame lines above and below the input, the status line under it all */
+        int status_y = s->rows - 1, under_y = s->rows - 2, input_y = s->rows - 3;
+        int over_y = s->rows - 4, content = over_y - 1;
         if (!splash_gone(a, now)) draw_splash(a, content, now);
-        if (a->nentries) draw_transcript(a, content, now);
-        draw_hairline(a, line_y, now);
+        /* the pings travel only through the open water above the conversation */
+        int open = a->tr.n ? transcript_draw(&a->tr, s, content, now) - 1 : content;
+        if (a->cfg->motion) {
+            pulse_update(&a->pulse, now, busy(a), input_y);
+            /* pings come from the whale while it's there, then from where you type */
+            double k = splash_alpha(a, now);
+            double ox = lerp(s->cols / 2.0, a->splash_x, k), oy = lerp(input_y, a->splash_y, k);
+            pulse_draw_rings(&a->pulse, s, 0, open, ox, oy, now);
+        }
+        draw_frame_line(a, over_y, now);
         draw_input(a, input_y);
+        draw_frame_line(a, under_y, now);
         draw_status(a, status_y);
     }
     buf_clear(&a->out);
@@ -553,19 +444,12 @@ static void render(app *a) {
 
 /* ---- frame scheduling ----------------------------------------------------- */
 
-static void on_frame(loop *l, void *ud) {
-    UNUSED(l);
-    app *a = ud;
-    a->frame_timer = 0;
-    a->last_frame = loop_now();
-    render(a);
-    if (animating(a, a->last_frame)) request_frame(a, moving_fast(a, a->last_frame));
-}
+static void on_frame(loop *l, void *ud);
 
-/* Coalesce redraw requests; a fast request can pull a calm one forward. */
-static void request_frame(app *a, bool fast) {
+/* Coalesce redraw requests; a sooner request pulls a later one forward. */
+static void schedule_after(app *a, uint64_t interval) {
     uint64_t now = loop_now();
-    uint64_t due = a->last_frame + (fast ? FRAME_FAST_MS : FRAME_CALM_MS);
+    uint64_t due = a->last_frame + interval;
     if (due < now) due = now;
     if (a->frame_timer) {
         if (a->frame_due <= due) return;
@@ -575,21 +459,70 @@ static void request_frame(app *a, bool fast) {
     a->frame_timer = loop_timer(a->loop, due - now, 0, on_frame, a);
 }
 
+static void on_frame(loop *l, void *ud) {
+    UNUSED(l);
+    app *a = ud;
+    a->frame_timer = 0;
+    a->last_frame = loop_now();
+    render(a);
+    uint64_t next = frame_interval(a, a->last_frame);
+    if (next) schedule_after(a, next);
+}
+
+static void request_frame(app *a, bool fast) {
+    schedule_after(a, fast ? FRAME_FAST_MS : FRAME_CALM_MS);
+}
+
 /* ---- input ---------------------------------------------------------------- */
 
 static void submit(app *a) {
     str text = editor_text(&a->ed);
-    if (!text.n || a->stream) return;
-    if (!a->splash_out) a->splash_out = loop_now();
-    add_entry(a, ENTRY_USER, text);
-    if (!a->api) {
-        add_entry(a, ENTRY_NOTE, S("Set DEEPSEEK_API_KEY to start talking to DeepSeek."));
-    } else {
-        push_history(a, ds_message_text(DS_USER, text));
-        start_reply(a);
-    }
+    if (!text.n || busy(a)) return;
+    leave_splash(a);
+    uint64_t now = loop_now();
+    transcript_add(&a->tr, ENTRY_USER, text, now);
+    a->declined = false;
+    if (!a->agent)
+        transcript_add(&a->tr, ENTRY_NOTE, S("Set DEEPSEEK_API_KEY to start talking to DeepSeek."),
+                       now);
+    else
+        agent_send(a->agent, text);
     editor_clear(&a->ed);
     a->input_scroll = 0;
+}
+
+static void answer(app *a, int choice) {
+    ask_prompt *q = &a->tr.ask;
+    if (!q->active) return;
+    bool last = choice == q->count - 1;
+    ag_answer ans = last ? AG_DENY : (choice == 1 ? AG_ALLOW_SESSION : AG_ALLOW);
+    q->active = false;
+    agent_answer(a->agent, ans);
+}
+
+/* Keys while the permission prompt is up. */
+static bool handle_prompt_key(app *a, const input_event *ev) {
+    ask_prompt *q = &a->tr.ask;
+    if (!q->active || ev->kind != INPUT_KEY) return false;
+    switch (ev->key) {
+    case KEY_UP: q->choice = (q->choice + q->count - 1) % q->count; return true;
+    case KEY_DOWN:
+    case KEY_TAB: q->choice = (q->choice + 1) % q->count; return true;
+    case KEY_ENTER: answer(a, q->choice); return true;
+    case KEY_ESCAPE: answer(a, q->count - 1); return true;
+    case KEY_CHAR:
+        if (ev->mods & (MOD_CTRL | MOD_ALT)) return false;
+        if (ev->cp == 'y')
+            answer(a, 0);
+        else if (ev->cp == 'a' && q->count == 3)
+            answer(a, 1);
+        else if (ev->cp == 'n')
+            answer(a, q->count - 1);
+        else if (ev->cp >= '1' && ev->cp < (uint32_t)('1' + q->count))
+            answer(a, (int)(ev->cp - '1'));
+        return true; /* other letters don't fall through to the input */
+    default: return false;
+    }
 }
 
 static void handle_debug_key(app *a, const input_event *ev) {
@@ -602,17 +535,22 @@ static void handle_debug_key(app *a, const input_event *ev) {
 }
 
 static void handle_event(app *a, const input_event *ev) {
+    if (ev->kind == INPUT_FOCUS_IN || ev->kind == INPUT_FOCUS_OUT) {
+        a->focused = ev->kind == INPUT_FOCUS_IN; /* in the background, the pulse rests */
+        return;
+    }
     if (a->opts.debug_keys) {
         handle_debug_key(a, ev);
         return;
     }
+    if (handle_prompt_key(a, ev)) return;
     if (ev->kind == INPUT_KEY && ev->key == KEY_CHAR && ev->mods == MOD_CTRL) {
         switch (ev->cp) {
         case 'c':
             if (!editor_empty(&a->ed))
                 editor_clear(&a->ed);
-            else if (a->stream)
-                stop_reply(a);
+            else if (busy(a))
+                agent_cancel(a->agent);
             else
                 loop_stop(a->loop);
             return;
@@ -634,10 +572,10 @@ static void handle_event(app *a, const input_event *ev) {
     if (ev->kind == INPUT_KEY) {
         switch (ev->key) {
         case KEY_ESCAPE:
-            if (a->stream) stop_reply(a);
+            if (busy(a)) agent_cancel(a->agent);
             return;
-        case KEY_PAGE_UP: a->scroll += MAX(1, a->page - 2); return;
-        case KEY_PAGE_DOWN: a->scroll = MAX(0, a->scroll - MAX(1, a->page - 2)); return;
+        case KEY_PAGE_UP: a->tr.scroll += MAX(1, a->tr.page - 2); return;
+        case KEY_PAGE_DOWN: a->tr.scroll = MAX(0, a->tr.scroll - MAX(1, a->tr.page - 2)); return;
         case KEY_ENTER:
             if (!(ev->mods & (MOD_SHIFT | MOD_ALT))) {
                 submit(a);
@@ -713,13 +651,26 @@ int app_run(const app_options *opts) {
     a.cfg = opts->config;
     a.loop = loop_new();
     a.t0 = loop_now();
-    arena_init(&a.frame, 16 * 1024);
+    a.focused = true;
+    a.live = a.tool = SIZE_MAX;
+    transcript_init(&a.tr);
+    a.tr.motion = a.cfg->motion;
+    pulse_init(&a.pulse, a.t0);
     input_init(&a.in);
     editor_init(&a.ed);
     term_size sz = term_get_size();
     screen_init(&a.scr, sz.cols, sz.rows, term_get_caps()->truecolor);
-    if (a.cfg->api_key)
+    if (a.cfg->api_key) {
         a.api = ds_client_new(a.loop, &(ds_config){a.cfg->api_key, a.cfg->base_url, 0, 0});
+        agent_config ac = {
+            .loop = a.loop,
+            .client = a.api,
+            .params = config_params(a.cfg),
+            .cwd = ".",
+            .policy = AG_ASK_USER,
+        };
+        a.agent = agent_new(&ac, on_agent, &a);
+    }
 
     loop_watch(a.loop, term_input_fd(), LOOP_READ, on_stdin, &a);
     loop_on_signal(a.loop, SIGWINCH, on_resize, &a);
@@ -730,19 +681,10 @@ int app_run(const app_options *opts) {
     loop_run(a.loop);
 
     term_close();
+    agent_free(a.agent); /* stops a running command before anything else goes */
     ds_client_free(a.api);
     loop_free(a.loop);
-    for (size_t i = 0; i < a.nentries; i++) {
-        buf_free(&a.entries[i].text);
-        buf_free(&a.entries[i].reasoning);
-        rdoc_free(&a.entries[i].md);
-    }
-    free(a.entries);
-    free(a.rows);
-    for (size_t i = 0; i < a.nhistory; i++)
-        ds_message_free(&a.history[i]);
-    free(a.history);
-    arena_free(&a.frame);
+    transcript_free(&a.tr);
     screen_free(&a.scr);
     editor_free(&a.ed);
     input_free(&a.in);

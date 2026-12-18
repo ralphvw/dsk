@@ -88,3 +88,40 @@ int utf8_width(str s) {
     }
     return total;
 }
+
+bool utf8_valid(str s) {
+    for (size_t i = 0; i < s.n;) {
+        if ((unsigned char)s.p[i] < 0x80) {
+            i++;
+            continue;
+        }
+        utf8proc_int32_t c;
+        utf8proc_ssize_t k =
+            utf8proc_iterate((const utf8proc_uint8_t *)s.p + i, (utf8proc_ssize_t)(s.n - i), &c);
+        if (k <= 0) return false;
+        i += (size_t)k;
+    }
+    return true;
+}
+
+void utf8_sanitize(str s, buf *out) {
+    buf_reserve(out, s.n);
+    size_t run = 0; /* start of the current stretch of valid bytes */
+    for (size_t i = 0; i < s.n;) {
+        if ((unsigned char)s.p[i] < 0x80) {
+            i++;
+            continue;
+        }
+        utf8proc_int32_t c;
+        utf8proc_ssize_t k =
+            utf8proc_iterate((const utf8proc_uint8_t *)s.p + i, (utf8proc_ssize_t)(s.n - i), &c);
+        if (k > 0) {
+            i += (size_t)k;
+            continue;
+        }
+        buf_append(out, s.p + run, i - run);
+        buf_puts(out, "\xEF\xBF\xBD");
+        run = ++i;
+    }
+    buf_append(out, s.p + run, s.n - run);
+}

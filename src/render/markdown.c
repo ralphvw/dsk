@@ -92,6 +92,7 @@ typedef struct {
 
     int em, strong, code_span, link, del, math, img;
     bool need_gap;
+    bool no_label; /* md_render_code: the block without its language line */
 } md;
 
 /* ---- runs ------------------------------------------------------------------ */
@@ -414,7 +415,7 @@ static void flush_code(md *m) {
     free(hl);
     runs_snap(&r);
 
-    if (lang.n) {
+    if (lang.n && !m->no_label) {
         begin_line(m, true);
         rdoc_add(m->out, S("│ "), STYLE_FG(MD_GUTTER));
         add_clipped(m->out, lang, (style){THEME_TERTIARY, COLOR_DEFAULT, ATTR_ITALIC},
@@ -874,6 +875,19 @@ static int on_text(MD_TEXTTYPE type, const MD_CHAR *text, MD_SIZE size, void *ud
     default: runs_add(&m->inl, s, text_style(m)); break;
     }
     return 0;
+}
+
+void md_render_code(str code, str lang, int width, rdoc *out) {
+    rdoc_clear(out);
+    md m;
+    memset(&m, 0, sizeof(m));
+    m.out = out;
+    m.width = MAX(width, 10);
+    m.no_label = true;
+    snprintf(m.lang, sizeof(m.lang), "%.*s", (int)MIN(lang.n, sizeof(m.lang) - 1), lang.p);
+    buf_append_str(&m.code, code);
+    flush_code(&m);
+    buf_free(&m.code);
 }
 
 void md_render(str markdown, int width, rdoc *out) {

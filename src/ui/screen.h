@@ -53,6 +53,8 @@ void screen_put(screen *s, int x, int y, str grapheme, int width, style st);
 /* Draw text on one row, clipped at `max_x` (exclusive). Returns the x after the text. */
 int screen_text(screen *s, int x, int y, str text, style st, int max_x);
 void screen_set_cursor(screen *s, int x, int y, bool visible);
+/* Nothing drawn at this cell in the frame being built (out of bounds counts as not blank). */
+bool screen_blank(const screen *s, int x, int y);
 
 /* Append the escape sequences for this frame to `out` and swap buffers. */
 void screen_flush(screen *s, buf *out);

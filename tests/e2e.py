@@ -5,8 +5,10 @@ at its own scenario. Every request is validated the way the real API would.
 """
 
 import json
+import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -61,8 +63,15 @@ class Mock(BaseHTTPRequestHandler):
             problems.append("stream must be true")
         if body.get("stream_options") != {"include_usage": True}:
             problems.append("missing stream_options.include_usage")
-        if not body.get("messages") or body["messages"][-1]["role"] != "user":
-            problems.append("last message must be from the user")
+        msgs = body.get("messages") or []
+        if not msgs or msgs[-1]["role"] not in ("user", "tool"):
+            problems.append("last message must be from the user or a tool")
+        if msgs and msgs[0]["role"] != "system":
+            problems.append("the first message should be the system prompt")
+        names = [t["function"]["name"] for t in body.get("tools", [])]
+        if sorted(names) != ["bash", "edit_file", "glob", "grep", "read_file", "write_file"]:
+            problems.append(f"unexpected tools {names}")
+        problems += check_tool_turns(msgs)
         if problems:
             return self.send(400, json.dumps({"error": {"message": "; ".join(problems)}}))
         getattr(self, "scenario_" + scenario)(body)
@@ -95,29 +104,104 @@ class Mock(BaseHTTPRequestHandler):
                                             chunk({}, "stop", USAGE), "data: [DONE]\n\n"],
                     delay=0.4)
 
+    # ---- tools: the first request asks for a call, the second answers with what came back
+
+    def ask_tool(self, name, args, reasoning="I should look."):
+        args = json.dumps(args)
+        parts = [chunk({"role": "assistant", "content": "", "reasoning_content": reasoning}),
+                 chunk({"tool_calls": [{"index": 0, "id": "call_1", "type": "function",
+                                        "function": {"name": name, "arguments": ""}}]})]
+        parts += [chunk({"tool_calls": [{"index": 0, "function": {"arguments": args[i:i + 7]}}]})
+                  for i in range(0, len(args), 7)]
+        parts += [chunk({}, "tool_calls", USAGE), "data: [DONE]\n\n"]
+        self.stream(parts)
+
+    def echo_tool_result(self, body):
+        result = body["messages"][-1]["content"]
+        self.stream([chunk({"content": "tool said: " + result}), chunk({}, "stop", USAGE),
+                     "data: [DONE]\n\n"])
+
+    def tool_round(self, body, name, args):
+        if body["messages"][-1]["role"] == "tool":
+            self.echo_tool_result(body)
+        else:
+            self.ask_tool(name, args)
+
+    def scenario_read(self, body):
+        self.tool_round(body, "read_file", {"path": "hello.txt"})
+
+    def scenario_edit(self, body):
+        self.tool_round(body, "edit_file",
+                        {"path": "notes.txt", "old_string": "draft", "new_string": "final"})
+
+    def scenario_shell(self, body):
+        self.tool_round(body, "bash", {"command": "echo from-shell; exit 4"})
+
+    def scenario_badtool(self, body):
+        self.tool_round(body, "teleport", {})
+
+    def scenario_two(self, body):
+        """Two calls in one reply, then two more rounds: the loop keeps going."""
+        tools = [m for m in body["messages"] if m["role"] == "tool"]
+        if len(tools) == 0:
+            parts = [chunk({"tool_calls": [
+                {"index": 0, "id": "a", "type": "function",
+                 "function": {"name": "glob", "arguments": '{"pattern":"*.txt"}'}},
+                {"index": 1, "id": "b", "type": "function",
+                 "function": {"name": "read_file", "arguments": '{"path":"hello.txt"}'}}]}),
+                chunk({}, "tool_calls", USAGE), "data: [DONE]\n\n"]
+            self.stream(parts)
+        elif len(tools) == 2:
+            self.ask_tool("grep", {"pattern": "hel+o"})
+        else:
+            self.stream([chunk({"content": f"done after {len(tools)} results"}),
+                         chunk({}, "stop", USAGE), "data: [DONE]\n\n"])
+
     def scenario_long(self, body):
         self.stream([chunk({"content": "cut"}), chunk({}, "length", USAGE), "data: [DONE]\n\n"])
 
 
+def check_tool_turns(msgs):
+    """Every tool call must be answered, and thinking must be sent back alongside tools."""
+    problems = []
+    for i, m in enumerate(msgs):
+        if m["role"] != "assistant" or not m.get("tool_calls"):
+            continue
+        if "reasoning_content" not in m:
+            problems.append("reasoning_content missing from an assistant message with tools")
+        ids = [c["id"] for c in m["tool_calls"]]
+        answered = [r.get("tool_call_id") for r in msgs[i + 1:i + 1 + len(ids)]
+                    if r["role"] == "tool"]
+        if answered != ids:
+            problems.append(f"tool calls {ids} answered by {answered}")
+    return problems
+
+
 def main():
-    dsk = sys.argv[1]
+    dsk = os.path.abspath(sys.argv[1])
     server = ThreadingHTTPServer(("127.0.0.1", 0), Mock)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_port}"
     failures = 0
 
-    def run(name, scenario, args, expect_code, out=None, err=None, key=KEY, stdin=None):
+    def run(name, scenario, args, expect_code, out=None, err=None, key=KEY, stdin=None,
+            cwd=None, out_has=None, check=None):
         nonlocal failures
         env = {"PATH": "/usr/bin:/bin", "DEEPSEEK_BASE_URL": f"{base}/{scenario}"}
         if key:
             env["DEEPSEEK_API_KEY"] = key
         p = subprocess.run([dsk, *args], input=stdin, capture_output=True, text=True,
-                           env=env, timeout=30)
+                           env=env, timeout=30, cwd=cwd)
         problems = []
         if p.returncode != expect_code:
             problems.append(f"exit {p.returncode}, wanted {expect_code}")
         if out is not None and p.stdout != out:
             problems.append(f"stdout {p.stdout!r}, wanted {out!r}")
+        for needle in out_has or []:
+            if needle not in p.stdout:
+                problems.append(f"stdout lacks {needle!r}: {p.stdout!r} / {p.stderr!r}")
+        if check and not check():
+            problems.append("the check after running failed")
         for needle in err or []:
             if needle not in p.stderr:
                 problems.append(f"stderr lacks {needle!r}: {p.stderr!r}")
@@ -144,6 +228,32 @@ def main():
     run("waits through keep-alives", "slow", ["-p", "x"], 0, out="patience\n")
     run("warns when the reply hits the length limit", "long", ["-p", "x"], 0, out="cut\n",
         err=["stopped early (length)"])
+
+    with tempfile.TemporaryDirectory() as work:
+        def write(name, text):
+            with open(os.path.join(work, name), "w") as f:
+                f.write(text)
+
+        def read(name):
+            with open(os.path.join(work, name)) as f:
+                return f.read()
+
+        write("hello.txt", "hello from a file\n")
+        run("reads a file when the model asks", "read", ["-p", "what's in it?"], 0, cwd=work,
+            out_has=["tool said: ", "1\thello from a file"], err=["Read", "hello.txt", "1 line"])
+        write("notes.txt", "a draft\n")
+        run("refuses edits without --yes", "edit", ["-p", "fix it"], 0, cwd=work,
+            out_has=["tool said: Not allowed"], err=["Edit", "notes.txt", "not allowed"],
+            check=lambda: read("notes.txt") == "a draft\n")
+        run("edits with --yes", "edit", ["-p", "fix it", "--yes"], 0, cwd=work,
+            out_has=["tool said: Edited notes.txt"], err=["+1 −1"],
+            check=lambda: read("notes.txt") == "a final\n")
+        run("runs commands with --yes", "shell", ["-p", "go", "-y"], 0, cwd=work,
+            out_has=["tool said: from-shell", "Exit code: 4"], err=["Run", "exit 4"])
+        run("tells the model about a tool that doesn't exist", "badtool", ["-p", "go"], 0,
+            cwd=work, out_has=["tool said: There is no tool named"])
+        run("keeps going over several rounds of tools", "two", ["-p", "go", "-v"], 0, cwd=work,
+            out_has=["done after 3 results"], err=["Find", "Read", "Search", "36 out"])
 
     server.shutdown()
     if hits.get("flaky") != 2:

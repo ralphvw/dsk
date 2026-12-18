@@ -24,9 +24,10 @@ static void add_message(yyjson_mut_doc *doc, yyjson_mut_val *arr, const ds_messa
         yyjson_mut_obj_add_null(doc, o, "content"); /* required, but nullable */
 
     if (m->role == DS_ASSISTANT) {
-        /* With tools, the API needs every earlier chain of thought sent back. */
-        if (with_reasoning && m->reasoning)
-            yyjson_mut_obj_add_str(doc, o, "reasoning_content", m->reasoning);
+        /* With tools, the API needs every earlier chain of thought sent back: even an
+           empty one, or a reply that called tools without thinking is rejected. */
+        if (with_reasoning)
+            yyjson_mut_obj_add_str(doc, o, "reasoning_content", m->reasoning ? m->reasoning : "");
         if (m->ntool_calls) {
             yyjson_mut_val *calls = yyjson_mut_obj_add_arr(doc, o, "tool_calls");
             for (size_t i = 0; i < m->ntool_calls; i++) {

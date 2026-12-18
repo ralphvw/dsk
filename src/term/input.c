@@ -199,6 +199,11 @@ static int decode_csi(input_decoder *d, const unsigned char *p, size_t n, bool f
         return tilde_key(params[0], mods, ev);
     case 'u': return kitty_key(params[0], mods, ev);
     case 'Z': return key(ev, KEY_TAB, 0, MOD_SHIFT);
+    case 'I':
+    case 'O':
+        if (np) return SKIP;
+        *ev = (input_event){.kind = final == 'I' ? INPUT_FOCUS_IN : INPUT_FOCUS_OUT};
+        return EVENT;
     default: return letter_key(final, mods, ev);
     }
 }
@@ -283,6 +288,10 @@ static const char *key_names[] = {
 void input_describe(const input_event *ev, char *out, size_t size) {
     if (ev->kind == INPUT_PASTE) {
         snprintf(out, size, "paste (%zu bytes)", ev->text.n);
+        return;
+    }
+    if (ev->kind == INPUT_FOCUS_IN || ev->kind == INPUT_FOCUS_OUT) {
+        snprintf(out, size, ev->kind == INPUT_FOCUS_IN ? "focus in" : "focus out");
         return;
     }
     char name[16];

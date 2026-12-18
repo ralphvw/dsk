@@ -1,0 +1,325 @@
+#include "app/transcript.h"
+
+#include "core/utf8.h"
+#include "render/markdown.h"
+#include "ui/text.h"
+#include "ui/theme.h"
+
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define FADE_IN_MS      320
+#define REASONING_LINES 3  /* how much live chain of thought to show */
+#define DIFF_LINES      24 /* the most of a diff, file or output shown under a tool */
+#define CODE_LINES      12
+#define OUTPUT_LINES    12
+
+void transcript_init(transcript *t) {
+    memset(t, 0, sizeof(*t));
+    arena_init(&t->frame, 16 * 1024);
+}
+
+static void entry_free(entry *e) {
+    buf_free(&e->text);
+    buf_free(&e->reasoning);
+    buf_free(&e->subject);
+    buf_free(&e->detail);
+    rdoc_free(&e->md);
+}
+
+void transcript_free(transcript *t) {
+    for (size_t i = 0; i < t->n; i++)
+        entry_free(&t->entries[i]);
+    free(t->entries);
+    free(t->rows);
+    arena_free(&t->frame);
+}
+
+entry *transcript_add(transcript *t, entry_kind kind, str text, uint64_t now) {
+    ARRAY_GROW(t->entries, t->cap, t->n + 1);
+    entry *e = &t->entries[t->n++];
+    *e = (entry){.kind = kind, .born = now};
+    buf_append_str(&e->text, text);
+    t->scroll = 0;
+    return e;
+}
+
+void transcript_drop_last(transcript *t) {
+    if (t->n) entry_free(&t->entries[--t->n]);
+}
+
+void entry_set_detail(entry *e, tool_show show, str text, const char *lang) {
+    buf_clear(&e->detail);
+    e->detail_more = 0;
+    e->show = show;
+    snprintf(e->lang, sizeof(e->lang), "%s", lang ? lang : "");
+    e->md_width = -1; /* lay it out again */
+    if (show == TOOL_SHOW_NONE) return;
+    size_t keep = show == TOOL_SHOW_DIFF   ? DIFF_LINES
+                  : show == TOOL_SHOW_CODE ? CODE_LINES
+                                           : OUTPUT_LINES;
+    size_t lines = 0, cut = text.n;
+    for (size_t i = 0; i < text.n; i++) {
+        if (text.p[i] != '\n') continue;
+        if (++lines == keep) cut = i;
+    }
+    if (text.n && text.p[text.n - 1] != '\n') lines++;
+    while (text.n && text.p[text.n - 1] == '\n')
+        text.n--;
+    buf_append_str(&e->detail, str_sub(text, 0, MIN(cut, text.n)));
+    if (lines > keep) e->detail_more = lines - keep;
+}
+
+/* ---- layout ------------------------------------------------------------------ */
+
+static str frame_printf(transcript *t, const char *fmt, ...) DSK_PRINTF(2, 3);
+static str frame_printf(transcript *t, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    char tmp[256];
+    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    if (n < 0) return S("");
+    size_t len = MIN((size_t)n, sizeof(tmp) - 1);
+    return str_make(arena_strndup(&t->frame, tmp, len), len);
+}
+
+static row *add_row(transcript *t, row r) {
+    ARRAY_GROW(t->rows, t->caprows, t->nrows + 1);
+    t->rows[t->nrows] = r;
+    return &t->rows[t->nrows++];
+}
+
+typedef struct {
+    transcript *t;
+    style st;
+    int x;
+} wrap_ctx;
+
+static void wrap_row(str line, void *ud) {
+    wrap_ctx *w = ud;
+    add_row(w->t, (row){.text = line, .st = w->st, .x = w->x});
+}
+
+static void add_wrapped(transcript *t, str text, style st, int x, int width) {
+    wrap_ctx w = {t, st, x};
+    text_wrap(text, width, wrap_row, &w);
+}
+
+static void layout_reasoning(transcript *t, const entry *e, int x, int width, style st) {
+    size_t first = t->nrows;
+    add_wrapped(t, buf_str(&e->reasoning), st, x, width);
+    /* keep only the newest few rows: a window onto the thinking, not a wall */
+    size_t n = t->nrows - first;
+    if (n > REASONING_LINES) {
+        memmove(&t->rows[first], &t->rows[t->nrows - REASONING_LINES],
+                REASONING_LINES * sizeof(row));
+        t->nrows = first + REASONING_LINES;
+    }
+}
+
+/* Lay out an answer's markdown, or a tool's block, reusing the last layout when it still fits. */
+static const rdoc *entry_doc(entry *e, int width) {
+    size_t len = e->kind == ENTRY_TOOL ? e->detail.len : e->text.len;
+    if (e->md_len != len || e->md_width != width || !e->md.nlines) {
+        if (e->kind == ENTRY_TOOL)
+            md_render_code(buf_str(&e->detail), str_from(e->lang), width, &e->md);
+        else
+            md_render(buf_str(&e->text), width, &e->md);
+        e->md_len = len;
+        e->md_width = width;
+    }
+    return &e->md;
+}
+
+static void add_doc(transcript *t, const rdoc *doc, int x) {
+    for (size_t i = 0; i < doc->nlines; i++)
+        add_row(t, (row){.kind = LINE_RICH, .doc = doc, .line = (uint32_t)i, .x = x});
+}
+
+static void layout_assistant(transcript *t, entry *e, int x, int width) {
+    style dim = STYLE_FG(THEME_TERTIARY);
+    bool words = e->text.len > 0;
+    if (e->live && !words) {
+        add_row(t, (row){.kind = LINE_SHIMMER,
+                         .x = x,
+                         .since = e->think_start,
+                         .text = e->status[0] ? str_from(e->status) : S("")});
+        if (e->reasoning.len) layout_reasoning(t, e, x, width, dim);
+    } else if (e->reasoning.len) {
+        double secs = (double)(e->think_end - e->think_start) / 1000.0;
+        add_row(t, (row){.text = secs < 1.0 ? S("thought briefly")
+                                            : frame_printf(t, "thought for %.0fs", secs),
+                         .st = dim,
+                         .x = x});
+    }
+    if (words) {
+        if (e->reasoning.len) add_row(t, (row){.text = S(""), .x = x});
+        const rdoc *doc = entry_doc(e, width);
+        add_doc(t, doc, x);
+        if (e->live && doc->nlines) t->rows[t->nrows - 1].cursor = true;
+    }
+    if (e->interrupted) add_row(t, (row){.text = S("interrupted"), .st = dim, .x = x});
+    if (!e->live && e->status[0]) add_row(t, (row){.text = str_from(e->status), .st = dim, .x = x});
+}
+
+static void layout_tool(transcript *t, entry *e, size_t index, int x, int width) {
+    add_row(t, (row){.kind = LINE_TOOL, .e = e, .x = x});
+    int inner = x + 2, iw = MAX(width - 2, 10);
+    if (e->show != TOOL_SHOW_NONE && e->detail.len) {
+        add_doc(t, entry_doc(e, iw), inner);
+        if (e->detail_more)
+            add_row(t, (row){.text = frame_printf(t, "… %zu more line%s", e->detail_more,
+                                                  e->detail_more == 1 ? "" : "s"),
+                             .st = STYLE_FG(THEME_TERTIARY),
+                             .x = inner});
+    }
+    if (t->ask.active && t->ask.entry == index) {
+        add_row(t,
+                (row){.text = str_from(t->ask.question), .st = STYLE_FG(THEME_TEXT), .x = inner});
+        for (int i = 0; i < t->ask.count; i++)
+            add_row(t, (row){.kind = LINE_CHOICE,
+                             .text = str_from(t->ask.options[i]),
+                             .choice = i,
+                             .x = inner});
+        return;
+    }
+    if (e->text.len) {
+        style st = STYLE_FG(e->tstate == TOOL_FAILED ? THEME_ERROR : THEME_TERTIARY);
+        add_wrapped(t, buf_str(&e->text), st, inner, iw);
+    }
+}
+
+static void layout_entry(transcript *t, size_t index, int width, uint64_t now) {
+    entry *e = &t->entries[index];
+    double k = ease_out_cubic(anim_progress(now, e->born, FADE_IN_MS));
+    int x = UI_MARGIN + 2;
+    switch (e->kind) {
+    case ENTRY_USER: {
+        size_t first = t->nrows;
+        add_wrapped(t, buf_str(&e->text), STYLE_FG(color_mix(THEME_FAINT, THEME_TEXT, k)), x,
+                    width);
+        t->rows[first].mark = S("›");
+        t->rows[first].mark_st = STYLE_FG(color_mix(THEME_FAINT, THEME_TERTIARY, k));
+        break;
+    }
+    case ENTRY_ASSISTANT: layout_assistant(t, e, x, width); break;
+    case ENTRY_TOOL: layout_tool(t, e, index, x, width); break;
+    case ENTRY_NOTE:
+        add_wrapped(t, buf_str(&e->text), STYLE_FG(color_mix(THEME_FAINT, THEME_SECONDARY, k)), x,
+                    width);
+        break;
+    case ENTRY_ERROR:
+        add_wrapped(t, buf_str(&e->text), STYLE_FG(color_mix(THEME_FAINT, THEME_ERROR, k)), x,
+                    width);
+        break;
+    }
+}
+
+/* ---- drawing ----------------------------------------------------------------- */
+
+/* "thinking", with a soft highlight sweeping across it. */
+static void draw_shimmer(screen *s, const row *r, int y, uint64_t now) {
+    static const char word[] = "thinking";
+    double t = (double)(now - r->since) / 1000.0;
+    double head = fmod(t * 9.0, (double)sizeof(word) + 8.0) - 4.0;
+    int x = r->x;
+    for (int i = 0; i < (int)sizeof(word) - 1; i++) {
+        double d = i - head;
+        uint32_t c = color_mix(THEME_TERTIARY, THEME_ACCENT_HI, exp(-d * d / 3.0));
+        screen_put(s, x++, y, str_make(&word[i], 1), 1, STYLE_FG(c));
+    }
+    if (r->text.n) screen_text(s, x + 3, y, r->text, STYLE_FG(THEME_TERTIARY), s->cols);
+}
+
+/* Draw text cut to fit before `max_x`, ending in an ellipsis if it doesn't. */
+static int text_fitted(screen *s, int x, int y, str text, style st, int max_x) {
+    if (x + utf8_width(text) <= max_x) return screen_text(s, x, y, text, st, max_x);
+    int end = screen_text(s, x, y, text, st, max_x - 1);
+    return screen_text(s, end, y, S("…"), st, max_x);
+}
+
+/* ● Verb subject: the dot breathes while the tool works. */
+static void draw_tool(transcript *t, screen *s, const row *r, int y, uint64_t now) {
+    const entry *e = r->e;
+    uint32_t dot = THEME_TERTIARY;
+    switch (e->tstate) {
+    case TOOL_PLANNED: dot = THEME_HAIRLINE; break;
+    case TOOL_ASKING: dot = THEME_ACCENT_HI; break;
+    case TOOL_RUNNING: {
+        double b = t->motion
+                       ? 0.5 - 0.5 * cos((double)(now - e->tool_start) / 1000.0 * 2.0 * M_PI / 1.1)
+                       : 1.0;
+        dot = color_mix(RGB(0x1B, 0x3A, 0x66), THEME_ACCENT_HI, b);
+        break;
+    }
+    case TOOL_DONE: dot = THEME_TERTIARY; break;
+    case TOOL_FAILED: dot = THEME_ERROR; break;
+    case TOOL_DECLINED: dot = THEME_HAIRLINE; break;
+    }
+    int max_x = s->cols - UI_MARGIN;
+    screen_put(s, UI_MARGIN, y, S("●"), 1, STYLE_FG(dot));
+    bool dim = e->tstate == TOOL_DECLINED;
+    style verb = {dim ? THEME_TERTIARY : THEME_TEXT, COLOR_DEFAULT, ATTR_BOLD};
+    int x = screen_text(s, r->x, y, str_from(e->verb), verb, max_x);
+    str subject = buf_str(&e->subject);
+    const char *nl = memchr(subject.p, '\n', subject.n);
+    bool more = nl != NULL;
+    if (nl) subject.n = (size_t)(nl - subject.p);
+    style st = STYLE_FG(dim ? THEME_TERTIARY : THEME_SECONDARY);
+    if (more) { /* a multi-line command: show its first line and say there's more */
+        buf tmp = {0};
+        buf_append_str(&tmp, subject);
+        buf_puts(&tmp, " …");
+        str shown = str_from(arena_strndup(&t->frame, tmp.data, tmp.len));
+        buf_free(&tmp);
+        subject = shown;
+    }
+    text_fitted(s, x + 1, y, subject, st, max_x);
+}
+
+static void draw_choice(const transcript *t, screen *s, const row *r, int y) {
+    bool on = t->ask.choice == r->choice;
+    if (on) screen_put(s, r->x, y, S("›"), 1, (style){THEME_ACCENT, COLOR_DEFAULT, ATTR_BOLD});
+    style st = on ? STYLE_FG(THEME_TEXT) : STYLE_FG(THEME_SECONDARY);
+    text_fitted(s, r->x + 2, y, r->text, st, s->cols - UI_MARGIN);
+}
+
+int transcript_draw(transcript *t, screen *s, int height, uint64_t now) {
+    int width = s->cols - 2 * UI_MARGIN - 2;
+    t->page = height;
+    if (width < 8 || height < 1) return height;
+    arena_reset(&t->frame);
+    t->nrows = 0;
+    for (size_t i = 0; i < t->n; i++) {
+        if (i) add_row(t, (row){.text = S("")});
+        layout_entry(t, i, width, now);
+    }
+    int total = (int)t->nrows;
+    t->scroll = CLAMP(t->scroll, 0, MAX(0, total - height));
+    int first = total - height - t->scroll; /* top visible row; negative leaves space above */
+    for (int i = MAX(first, 0); i < total; i++) {
+        const row *r = &t->rows[i];
+        int y = i - first;
+        if (r->mark.n) screen_text(s, UI_MARGIN, y, r->mark, r->mark_st, r->x);
+        int end = r->x, max_x = s->cols - UI_MARGIN;
+        switch (r->kind) {
+        case LINE_SHIMMER: draw_shimmer(s, r, y, now); break;
+        case LINE_RICH: end = rdoc_draw_line(r->doc, r->line, s, r->x, y, max_x); break;
+        case LINE_TOOL: draw_tool(t, s, r, y, now); break;
+        case LINE_CHOICE: draw_choice(t, s, r, y); break;
+        case LINE_TEXT: end = screen_text(s, r->x, y, r->text, r->st, max_x); break;
+        }
+        if (r->cursor) screen_put(s, end, y, S("▍"), 1, STYLE_FG(THEME_ACCENT));
+    }
+    if (t->scroll > 0)
+        screen_put(s, s->cols - UI_MARGIN - 1, height - 1, S("↓"), 1, STYLE_FG(THEME_ACCENT));
+    return total ? MAX(-first, 0) : height;
+}
+
+bool transcript_fading(const transcript *t, uint64_t now) {
+    return t->n && now < t->entries[t->n - 1].born + FADE_IN_MS;
+}

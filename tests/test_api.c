@@ -215,6 +215,15 @@ static void builds_requests(void) {
     yyjson_doc_free(doc);
     free(json);
 
+    /* ...even when a reply called tools without thinking: an empty one, not a missing one */
+    msgs[2].reasoning = NULL;
+    json = ds_build_request(&p, msgs, ARRAY_LEN(msgs), &len);
+    doc = yyjson_read(json, len, 0);
+    root = yyjson_doc_get_root(doc);
+    CHECK_STR(str_from(yyjson_get_str(at(root, "/messages/2/reasoning_content"))), "");
+    yyjson_doc_free(doc);
+    free(json);
+
     p.tools_json = "{not json";
     CHECK(ds_build_request(&p, msgs, 1, &len) == NULL);
     p.tools_json = "{}";

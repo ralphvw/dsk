@@ -11,4 +11,8 @@
  */
 void md_render(str markdown, int width, rdoc *out);
 
+/* One code block, highlighted and folded like a fenced block, without the language line.
+   "output" shows a command's output; "diff" a patch. */
+void md_render_code(str code, str lang, int width, rdoc *out);
+
 #endif

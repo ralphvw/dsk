@@ -36,6 +36,8 @@ static void escape_sequences(void) {
     CHECK_KEYS("\x1b[3~\x1b[5~\x1b[H\x1bOF", "delete pageup home end");
     CHECK_KEYS("\x1bOP\x1b[15~\x1b[24~", "f1 f5 f12");
     CHECK_KEYS("\x1b[Z", "shift+tab");
+    CHECK_KEYS("\x1b[I\x1b[Oa", "focus in focus out a"); /* not SS3 O */
+    CHECK_KEYS("\x1bOA", "up");
     CHECK_KEYS("\x1b"
                "b\x1b\x7f",
                "alt+b alt+backspace");

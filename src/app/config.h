@@ -9,6 +9,7 @@ typedef struct {
     const char *model;    /* --model, DSK_MODEL */
     const char *effort;   /* --effort */
     ds_thinking thinking; /* --no-think */
+    bool motion;          /* ambient animation; off with DSK_REDUCE_MOTION */
 } dsk_config;
 
 /* Defaults, then the environment. Flags are applied on top by main(). */
