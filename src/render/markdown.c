@@ -21,11 +21,19 @@
 #define MD_GUTTER      THEME_HAIRLINE
 
 static const uint32_t HL_COLORS[HL_COUNT] = {
-    [HL_PLAIN] = RGB(0xDF, 0xDF, 0xE0),   [HL_KEYWORD] = RGB(0xFC, 0x5F, 0xA3),
-    [HL_TYPE] = RGB(0x5D, 0xD8, 0xFF),    [HL_STRING] = RGB(0xFC, 0x6A, 0x5D),
-    [HL_NUMBER] = RGB(0xD0, 0xBF, 0x69),  [HL_COMMENT] = RGB(0x6C, 0x79, 0x86),
-    [HL_PREPROC] = RGB(0xFD, 0x8F, 0x3F), [HL_ADDED] = RGB(0x30, 0xD1, 0x58),
-    [HL_REMOVED] = RGB(0xFF, 0x45, 0x3A), [HL_META] = THEME_ACCENT_HI,
+    [HL_PLAIN] = RGB(0xDF, 0xDF, 0xE0),
+    [HL_KEYWORD] = RGB(0xFC, 0x5F, 0xA3),
+    [HL_TYPE] = RGB(0x5D, 0xD8, 0xFF),
+    [HL_STRING] = RGB(0xFC, 0x6A, 0x5D),
+    [HL_NUMBER] = RGB(0xD0, 0xBF, 0x69),
+    [HL_COMMENT] = RGB(0x6C, 0x79, 0x86),
+    [HL_PREPROC] = RGB(0xFD, 0x8F, 0x3F),
+    [HL_ADDED] = RGB(0x30, 0xD1, 0x58),
+    [HL_REMOVED] = RGB(0xFF, 0x45, 0x3A),
+    [HL_META] = THEME_ACCENT_HI,
+    [HL_HEADER] = THEME_TEXT,
+    [HL_PROMPT] = THEME_TERTIARY,
+    [HL_OUTPUT] = THEME_SECONDARY,
 };
 
 /* ---- state ----------------------------------------------------------------- */
@@ -167,6 +175,11 @@ static void add_clipped(rdoc *out, str text, style st, int max) {
 
 static str rdoc_span_text_raw(const char *base, rspan sp) {
     return str_make(base + sp.off, sp.len);
+}
+
+static void pad(rdoc *out, int n) {
+    for (int i = 0; i < n; i++)
+        rdoc_add(out, S(" "), STYLE_DEFAULT);
 }
 
 /* ---- prefixes: the margins that containers draw ---------------------------- */
@@ -328,26 +341,48 @@ static void flush_text_leaf(md *m) {
     runs_clear(&m->inl);
 }
 
-/* Hard-wrap a code line by columns: code must not be reflowed at spaces. */
-static void emit_code_line(md *m, const runs *r, size_t lo, size_t hi, int width) {
+/*
+ * Fold a code line that doesn't fit; lines that do are never touched. The fold
+ * goes at the last space in the back two-thirds of the row if there is one,
+ * else at the edge. Continuations hang under the line's indentation (past a
+ * diff's +/- marker) plus two, so they don't read as lines of their own.
+ */
+static void emit_code_line(md *m, const runs *r, size_t lo, size_t hi, int width, bool diff) {
+    str s = str_make(r->text.data, hi);
+    size_t ind = lo + (diff && lo < hi && strchr("+- ", s.p[lo]) ? 1 : 0);
+    while (ind < hi && s.p[ind] == ' ')
+        ind++;
+    /* at most half the row, and never so much that a wide glyph can't fit after it */
+    int hang = MIN(MIN((int)(ind - lo) + 2, width / 2), width - 2);
+
     size_t start = lo;
-    int col = 0;
-    for (size_t i = lo; i < hi;) {
-        int w;
-        size_t k = utf8_grapheme(str_make(r->text.data, hi), i, &w);
-        if (col + w > width && col > 0) {
-            begin_line(m, false);
-            rdoc_add(m->out, S("│ "), STYLE_FG(MD_GUTTER));
-            emit_slice(m->out, r, start, i);
-            start = i;
-            col = 0;
+    bool first = true;
+    do {
+        int room = first ? width : width - hang;
+        size_t i = start, cut = hi, space = 0;
+        int col = 0, w;
+        while (i < hi) {
+            size_t k = utf8_grapheme(s, i, &w);
+            if (col + w > room && col > 0) {
+                cut = i;
+                break;
+            }
+            if (s.p[i] == ' ' && col >= room / 3) space = i;
+            col += w;
+            i += k;
         }
-        col += w;
-        i += k;
-    }
-    begin_line(m, false);
-    rdoc_add(m->out, S("│ "), STYLE_FG(MD_GUTTER));
-    emit_slice(m->out, r, start, hi);
+        size_t next = cut;
+        if (cut < hi && space > start) { /* fold at the space and drop it */
+            cut = space;
+            next = space + 1;
+        }
+        begin_line(m, false);
+        rdoc_add(m->out, S("│ "), STYLE_FG(MD_GUTTER));
+        if (!first) pad(m->out, hang);
+        emit_slice(m->out, r, start, cut);
+        start = next;
+        first = false;
+    } while (start < hi);
 }
 
 static void flush_code(md *m) {
@@ -370,8 +405,12 @@ static void flush_code(md *m) {
     for (size_t i = 0; i < nhl; i++) {
         style st = STYLE_FG(HL_COLORS[hl[i].kind]);
         if (hl[i].kind == HL_COMMENT) st.attr |= ATTR_ITALIC;
+        if (hl[i].kind == HL_HEADER) st.attr |= ATTR_BOLD;
         runs_add(&r, str_make(code.data + hl[i].off, hl[i].len), st);
     }
+    /* folded diff lines hang past their +/- marker */
+    bool diff = nhl && (hl[0].kind == HL_HEADER || hl[0].kind == HL_META ||
+                        hl[0].kind == HL_ADDED || hl[0].kind == HL_REMOVED);
     free(hl);
     runs_snap(&r);
 
@@ -385,7 +424,7 @@ static void flush_code(md *m) {
     size_t start = 0;
     for (size_t i = 0; i <= r.text.len; i++) {
         if (i == r.text.len || r.text.data[i] == '\n') {
-            emit_code_line(m, &r, start, i, width);
+            emit_code_line(m, &r, start, i, width, diff);
             start = i + 1;
         }
     }
@@ -449,11 +488,6 @@ static void collect_range(str line, void *ud) {
     lr->starts[lr->n] = (size_t)(line.p - base);
     lr->ends[lr->n] = lr->starts[lr->n] + line.n;
     lr->n++;
-}
-
-static void pad(rdoc *out, int n) {
-    for (int i = 0; i < n; i++)
-        rdoc_add(out, S(" "), STYLE_DEFAULT);
 }
 
 /* Narrow screens: each row as "Header: value" lines, rows apart. */

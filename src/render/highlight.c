@@ -19,6 +19,7 @@ typedef struct {
     bool dollar_vars;   /* $name in shells */
     const char *keywords;
     const char *types;
+    bool word_comments; /* the comment marker counts only at the start of a word */
 } lang_def;
 
 #define C_TYPES                                                                                    \
@@ -29,18 +30,19 @@ typedef struct {
     "typedef static extern const volatile inline register sizeof restrict _Noreturn _Alignof "
 
 static const lang_def LANGS[] = {
-    {" c h ", "//", NULL, "/*", "*/", "\"'", false, true, false, C_KEYWORDS, C_TYPES},
+    {" c h ", "//", NULL, "/*", "*/", "\"'", false, true, false, C_KEYWORDS, C_TYPES, false},
     {" cpp c++ cc cxx hpp hh hxx ", "//", NULL, "/*", "*/", "\"'", false, true, false,
      C_KEYWORDS " class public private protected virtual override final template typename "
                 "namespace using new delete try catch throw noexcept constexpr consteval auto "
                 "decltype operator friend explicit mutable this co_await co_return co_yield ",
-     C_TYPES " std string vector map unique_ptr shared_ptr nullptr "},
+     C_TYPES " std string vector map unique_ptr shared_ptr nullptr ", false},
     {" python py ", "#", NULL, NULL, NULL, "\"'", true, false, false,
      " def class return if elif else for while in not and or is import from as with try except "
      "finally raise pass break continue lambda yield global nonlocal async await del assert match "
      "case ",
      " None True False self int str float list dict set tuple bool bytes object type print len "
-     "range "},
+     "range ",
+     false},
     {" javascript js jsx mjs typescript ts tsx ", "//", NULL, "/*", "*/", "\"'`", false, false,
      false,
      " function return if else for while do switch case default break continue var let const new "
@@ -48,47 +50,52 @@ static const lang_def LANGS[] = {
      "yield try catch finally throw interface type enum implements declare readonly public "
      "private protected static ",
      " null undefined true false number string boolean any unknown never void object Promise "
-     "Array Map Set "},
+     "Array Map Set ",
+     false},
     {" go golang ", "//", NULL, "/*", "*/", "\"'`", false, false, false,
      " func return if else for range switch case default break continue go defer select chan "
      "package import type struct interface map var const fallthrough goto ",
      " nil true false int int8 int16 int32 int64 uint uint8 uint16 uint32 uint64 float32 float64 "
-     "string bool byte rune error any "},
+     "string bool byte rune error any ",
+     false},
     {" rust rs ", "//", NULL, "/*", "*/", "\"", false, false, false,
      " fn let mut return if else for while loop match in impl trait struct enum pub use mod crate "
      "self super where as ref move async await dyn unsafe const static type break continue ",
      " Self true false None Some Ok Err i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f32 "
-     "f64 bool char str String Vec Option Result Box "},
+     "f64 bool char str String Vec Option Result Box ",
+     false},
     {" swift ", "//", NULL, "/*", "*/", "\"", false, false, false,
      " func let var return if else guard for while repeat in switch case default break continue "
      "struct class enum protocol extension import init deinit self super throws throw try catch "
      "async await some any where public private internal fileprivate static override mutating ",
-     " nil true false Int Double Float String Bool Array Dictionary Set Optional Void "},
+     " nil true false Int Double Float String Bool Array Dictionary Set Optional Void ", false},
     {" java kotlin kt ", "//", NULL, "/*", "*/", "\"'", false, false, false,
      " class interface enum extends implements public private protected static final abstract "
      "return if else for while do switch case default break continue new try catch finally throw "
      "throws import package this super fun val var when is in object override ",
      " null true false void int long short byte char float double boolean String Integer List "
-     "Map "},
-    {" sh bash zsh shell console fish ", "#", NULL, NULL, NULL, "\"'", false, false, true,
+     "Map ",
+     false},
+    {" sh bash zsh shell fish ", "#", NULL, NULL, NULL, "\"'", false, false, true,
      " if then else elif fi for while until do done case esac in function return local export "
      "readonly set unset source exit ",
-     " echo cd ls cat grep sed awk find make git rm cp mv mkdir sudo printf "},
-    {" json jsonc ", "//", NULL, "/*", "*/", "\"", false, false, false, "", " true false null "},
+     " echo cd ls cat grep sed awk find make git rm cp mv mkdir sudo printf ", true},
+    {" json jsonc ", "//", NULL, "/*", "*/", "\"", false, false, false, "", " true false null ",
+     false},
     {" yaml yml toml ini ", "#", NULL, NULL, NULL, "\"'", false, false, false, "",
-     " true false null yes no on off "},
+     " true false null yes no on off ", false},
     {" sql ", "--", NULL, "/*", "*/", "'\"", false, false, false,
      " select from where insert into values update set delete create table drop alter index join "
      "left right inner outer on group by order having limit offset as and or not null is in "
      "distinct union all primary key foreign references default ",
-     " int integer text varchar bigint boolean timestamp date real "},
+     " int integer text varchar bigint boolean timestamp date real ", false},
     {" lua ", "--", NULL, NULL, NULL, "\"'", false, false, false,
      " function local return if then else elseif end for while do repeat until in and or not "
      "break ",
-     " nil true false "},
+     " nil true false ", false},
     {" make makefile mk cmake meson ", "#", NULL, NULL, NULL, "\"'", false, false, true,
      " if else endif ifeq ifneq include project executable library dependency foreach endforeach ",
-     ""},
+     "", false},
 };
 
 static bool word_in(const char *list, const char *w, size_t n) {
@@ -115,8 +122,39 @@ static bool is_diff(str lang) {
     return str_eq(lang, S("diff")) || str_eq(lang, S("patch")) || str_eq(lang, S("udiff"));
 }
 
+static bool is_console(str lang) {
+    return str_eq(lang, S("console")) || str_eq(lang, S("shell-session")) ||
+           str_eq(lang, S("terminal")) || str_eq(lang, S("sh-session"));
+}
+
+static bool has_prefix(str s, size_t i, const char *p) {
+    size_t n = strlen(p);
+    return i + n <= s.n && memcmp(s.p + i, p, n) == 0;
+}
+
+/* Where the first line with something on it starts. */
+static size_t first_content_line(str s) {
+    size_t i = 0, line = 0;
+    while (i < s.n && (s.p[i] == '\n' || s.p[i] == ' ')) {
+        if (s.p[i] == '\n') line = i + 1;
+        i++;
+    }
+    return line;
+}
+
+/* Untagged code that opens like a patch: git, diff -u, svn, or a bare hunk. */
+static bool looks_like_diff(str s) {
+    size_t i = first_content_line(s);
+    return has_prefix(s, i, "diff --git ") || has_prefix(s, i, "--- ") ||
+           has_prefix(s, i, "Index: ") || has_prefix(s, i, "@@ -");
+}
+
+static bool starts_with_prompt(str s, size_t i) {
+    return has_prefix(s, i, "$ ") || has_prefix(s, i, "% ");
+}
+
 bool highlight_known(str lang) {
-    return is_diff(lang) || find_lang(lang) != NULL;
+    return is_diff(lang) || is_console(lang) || find_lang(lang) != NULL;
 }
 
 typedef struct {
@@ -146,18 +184,26 @@ static size_t line_end(str s, size_t i) {
     return i;
 }
 
+/*
+ * File headers run from a "diff"/"Index:" line (or the top) to the first hunk,
+ * so a removed line that happens to start with "--" isn't taken for one.
+ */
 static void lex_diff(str s, run_list *out) {
+    bool header = true;
     for (size_t i = 0; i < s.n;) {
         size_t e = line_end(s, i);
         hl_kind k = HL_PLAIN;
-        if (starts(s, i, "+++") || starts(s, i, "---"))
+        if (starts(s, i, "diff ") || starts(s, i, "Index: ")) header = true;
+        if (starts(s, i, "@@")) {
+            header = false;
             k = HL_META;
-        else if (s.p[i] == '+')
+        } else if (header) {
+            k = HL_HEADER;
+        } else if (e > i && s.p[i] == '+') {
             k = HL_ADDED;
-        else if (s.p[i] == '-')
+        } else if (e > i && s.p[i] == '-') {
             k = HL_REMOVED;
-        else if (s.p[i] == '@')
-            k = HL_META;
+        }
         push(out, i, e - i, k);
         if (e < s.n) push(out, e, 1, HL_PLAIN);
         i = e + 1;
@@ -192,7 +238,8 @@ static void lex(const lang_def *L, str s, run_list *out) {
             continue;
         }
         line_start = false;
-        if (starts(s, i, L->line_comment) || starts(s, i, L->line_comment2)) {
+        bool word_start = !L->word_comments || i == 0 || s.p[i - 1] == ' ' || s.p[i - 1] == '\t';
+        if (word_start && (starts(s, i, L->line_comment) || starts(s, i, L->line_comment2))) {
             i = line_end(s, i);
             push(out, start, i - start, HL_COMMENT);
             continue;
@@ -263,11 +310,42 @@ static void lex(const lang_def *L, str s, run_list *out) {
     }
 }
 
+/* Lex `s[lo, hi)` as language L, appending runs at their offsets in `s`. */
+static void lex_range(const lang_def *L, str s, size_t lo, size_t hi, run_list *out) {
+    run_list tmp = {0};
+    lex(L, str_sub(s, lo, hi), &tmp);
+    for (size_t i = 0; i < tmp.n; i++)
+        push(out, lo + tmp.runs[i].off, tmp.runs[i].len, tmp.runs[i].kind);
+    free(tmp.runs);
+}
+
+/* "$ cmd" lines (and their backslash continuations) are commands; the rest is output. */
+static void lex_console(str s, run_list *out) {
+    const lang_def *sh = find_lang(S("sh"));
+    bool continued = false;
+    for (size_t i = 0; i < s.n;) {
+        size_t e = line_end(s, i);
+        if (continued || starts_with_prompt(s, i)) {
+            size_t cmd = continued ? i : i + 1;
+            if (!continued) push(out, i, 1, HL_PROMPT);
+            lex_range(sh, s, cmd, e, out);
+            continued = e > i && s.p[e - 1] == '\\';
+        } else {
+            push(out, i, e - i, HL_OUTPUT);
+        }
+        if (e < s.n) push(out, e, 1, HL_PLAIN);
+        i = e + 1;
+    }
+}
+
 size_t highlight(str lang, str code, hl_run **runs) {
     run_list out = {0};
     const lang_def *L = find_lang(lang);
-    if (is_diff(lang))
+    bool shell = L && L == find_lang(S("sh"));
+    if (is_diff(lang) || (!lang.n && looks_like_diff(code)))
         lex_diff(code, &out);
+    else if (is_console(lang) || (shell && starts_with_prompt(code, first_content_line(code))))
+        lex_console(code, &out);
     else if (L)
         lex(L, code, &out);
     else

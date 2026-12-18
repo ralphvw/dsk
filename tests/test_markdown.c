@@ -95,7 +95,16 @@ static void code_blocks(void) {
     CHECK(style_of("int").fg != style_of("x =").fg);
     CHECK(style_of("// one").attr & ATTR_ITALIC);
     CHECK_MD("```\n\tindented\n```", 40, "│     indented");
-    CHECK_MD("```\n0123456789abcdef\n```", 12, "│ 0123456789|│ abcdef"); /* hard wrap */
+    /* long lines fold at the edge, or at a late space, and hang under their indent */
+    CHECK_MD("```\n0123456789abcdef\n```", 12, "│ 0123456789|│   abcdef");
+    CHECK_MD("```\n  aaaa bbbb cccc\n```", 14, "│   aaaa bbbb|│     cccc");
+    CHECK_MD("```\nab cdefghijklmn\n```", 12, "│ ab cdefghi|│   jklmn"); /* early space: edge */
+    CHECK_MD("```diff\n@@ -1 +1 @@\n+    xxxx yyyy\n```", 14,
+             "│ diff|│ @@ -1 +1 @@|│ +    xxxx|│       yyyy"); /* hang capped at half */
+    /* deep in quotes the code area is 2 columns: a folded wide glyph still fits */
+    render(">>>>```\nab🐋🐋\n```", 12);
+    for (size_t l = 0; l < doc.nlines; l++)
+        CHECK(rdoc_line_width(&doc, l) <= 12);
     CHECK_MD("text\n\n```\ncode\n```\n\nmore", 40, "text||│ code||more");
     CHECK_MD("- item\n\n  ```\n  x\n  ```", 40, "• item||  │ x");
     CHECK_MD("```py\nunfinished", 40, "│ py|│ unfinished"); /* still streaming */
@@ -154,6 +163,13 @@ static void math(void) {
     CHECK_EQ(style_of("x").attr & ATTR_ITALIC, ATTR_ITALIC);
 }
 
+/* The kind of run covering byte `off`. */
+static hl_kind kind_at(const hl_run *runs, size_t n, size_t off) {
+    for (size_t i = 0; i < n; i++)
+        if (off >= runs[i].off && off < runs[i].off + runs[i].len) return runs[i].kind;
+    return HL_COUNT;
+}
+
 static void highlighting(void) {
     hl_run *runs;
     str code = S("if (x) return \"s\"; // c\n#include <a>\n");
@@ -181,6 +197,35 @@ static void highlighting(void) {
         removed |= runs[i].kind == HL_REMOVED;
     }
     CHECK(added && removed);
+    free(runs);
+
+    /* untagged patches are recognized; file headers end at the first hunk */
+    str patch = S("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n--- a sql comment\n+new\n");
+    n = highlight(S(""), patch, &runs);
+    CHECK_EQ(runs[0].kind, HL_HEADER);
+    hl_kind last_dashes = HL_PLAIN;
+    for (size_t i = 0; i < n; i++)
+        if (runs[i].len >= 3 && memcmp(patch.p + runs[i].off, "---", 3) == 0)
+            last_dashes = runs[i].kind;
+    CHECK_EQ(last_dashes, HL_REMOVED);
+    free(runs);
+    n = highlight(S(""), S("just text\n--- not a diff\n"), &runs);
+    CHECK_EQ(n, 1);
+    CHECK_EQ(runs[0].kind, HL_PLAIN);
+    free(runs);
+
+    /* shell sessions: prompt, command, output; continuations stay commands */
+    str session = S("$ echo a#b \\\n  more\nhi\n");
+    n = highlight(S("bash"), session, &runs);
+    CHECK_EQ(runs[0].kind, HL_PROMPT);
+    CHECK_EQ(kind_at(runs, n, 2), HL_TYPE);    /* echo */
+    CHECK_EQ(kind_at(runs, n, 8), HL_PLAIN);   /* the # in a#b is not a comment */
+    CHECK_EQ(kind_at(runs, n, 15), HL_PLAIN);  /* "more" continues the command */
+    CHECK_EQ(kind_at(runs, n, 20), HL_OUTPUT); /* hi */
+    free(runs);
+    n = highlight(S("bash"), S("echo hi # note\n"), &runs); /* plain script: no prompts */
+    CHECK(runs[0].kind != HL_PROMPT);
+    CHECK_EQ(runs[n - 1].kind == HL_COMMENT || runs[n - 2].kind == HL_COMMENT, 1);
     free(runs);
 
     n = highlight(S("python"), S("def f():\n    \"\"\"doc\n    more\"\"\"\n"), &runs);
