@@ -1,32 +1,66 @@
 #include "app/app.h"
+#include "app/config.h"
+#include "app/headless.h"
 
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 static void usage(FILE *f) {
-    fputs("usage: dsk [--keys] [--version] [--help]\n"
+    fputs("usage: dsk [options] [-p prompt]\n"
           "\n"
-          "  --keys     show how key presses decode, for debugging terminals\n"
-          "  --version  print the version\n",
+          "  -p, --print PROMPT  answer once and exit; '-' reads the prompt from stdin\n"
+          "  -m, --model NAME    deepseek-flash (default) or deepseek-v4-pro\n"
+          "      --effort LEVEL  reasoning effort: low, high or max\n"
+          "      --no-think      answer without thinking first\n"
+          "  -v, --verbose       with -p: show thinking and token usage on stderr\n"
+          "      --keys          show how key presses decode, for debugging terminals\n"
+          "      --version       print the version\n"
+          "\n"
+          "environment: DEEPSEEK_API_KEY (required), DEEPSEEK_BASE_URL, DSK_MODEL\n",
           f);
 }
 
+static bool is(const char *arg, const char *s, const char *l) {
+    return (s && !strcmp(arg, s)) || !strcmp(arg, l);
+}
+
 int main(int argc, char **argv) {
+    dsk_config cfg;
+    config_load(&cfg);
     app_options opts = {0};
+    const char *prompt = NULL;
+    bool verbose = false;
+
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--keys")) {
+        const char *a = argv[i];
+        bool has_value = i + 1 < argc;
+        if (is(a, "-p", "--print") && has_value) {
+            prompt = argv[++i];
+        } else if (is(a, "-m", "--model") && has_value) {
+            cfg.model = argv[++i];
+        } else if (is(a, NULL, "--effort") && has_value) {
+            cfg.effort = argv[++i];
+        } else if (is(a, NULL, "--no-think")) {
+            cfg.thinking = DS_THINK_OFF;
+        } else if (is(a, "-v", "--verbose")) {
+            verbose = true;
+        } else if (is(a, NULL, "--keys")) {
             opts.debug_keys = true;
-        } else if (!strcmp(argv[i], "--version")) {
+        } else if (is(a, NULL, "--version")) {
             puts("dsk " DSK_VERSION);
             return 0;
-        } else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
+        } else if (is(a, "-h", "--help")) {
             usage(stdout);
             return 0;
         } else {
-            fprintf(stderr, "dsk: unknown option '%s'\n", argv[i]);
+            fprintf(stderr, "dsk: unknown or incomplete option '%s'\n", a);
             usage(stderr);
             return 2;
         }
     }
+    if (!prompt && !isatty(STDIN_FILENO)) prompt = "-"; /* echo hi | dsk */
+    if (prompt) return headless_run(&cfg, prompt, verbose);
+    opts.config = &cfg;
     return app_run(&opts);
 }

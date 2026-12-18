@@ -48,6 +48,7 @@ third_party_lib = static_library('third_party',
 )
 
 m_dep = cc.find_library('m', required: false)
+curl_dep = dependency('libcurl', version: '>=7.66')
 src_inc = include_directories('src')
 
 core_src = files(
@@ -57,7 +58,14 @@ core_src = files(
   'src/core/utf8.c',
 )
 lib_src = core_src + files(
+  'src/api/client.c',
+  'src/api/decode.c',
+  'src/api/pricing.c',
+  'src/api/request.c',
+  'src/api/types.c',
   'src/loop/loop.c',
+  'src/net/http.c',
+  'src/net/sse.c',
   'src/term/input.c',
   'src/term/term.c',
   'src/ui/anim.c',
@@ -70,16 +78,17 @@ lib_src = core_src + files(
 dsk_lib = static_library('dsk', lib_src,
   include_directories: [src_inc, third_party_inc],
   link_with: third_party_lib,
-  dependencies: m_dep,
+  dependencies: [m_dep, curl_dep],
   c_args: warnings,
 )
 dsk_dep = declare_dependency(
   include_directories: [src_inc, third_party_inc],
   link_with: [dsk_lib, third_party_lib],
-  dependencies: m_dep,
+  dependencies: [m_dep, curl_dep],
 )
 
-executable('dsk', 'src/main.c', 'src/app/app.c',
+dsk_exe = executable('dsk',
+  'src/main.c', 'src/app/app.c', 'src/app/config.c', 'src/app/headless.c',
   dependencies: dsk_dep,
   c_args: warnings,
   install: true,
@@ -90,18 +99,34 @@ executable('whale-preview', 'tools/whale_preview.c',
   c_args: warnings,
 )
 
-foreach t : ['core', 'input', 'editor', 'text', 'loop', 'screen']
+foreach t : ['core', 'input', 'editor', 'text', 'loop', 'screen', 'sse', 'api']
   test(t, executable('test_' + t, 'tests/test_' + t + '.c',
     dependencies: dsk_dep,
     c_args: warnings,
   ))
 endforeach
 
+# End to end: the real binary against a local mock of the DeepSeek API.
+python = find_program('python3', required: false)
+if python.found()
+  test('e2e', python,
+    args: ['-I', files('tests/e2e.py'), dsk_exe],
+    timeout: 120,
+  )
+endif
+
 # Fuzzers need clang with libFuzzer, e.g. CC=$(brew --prefix llvm)/bin/clang.
 if get_option('fuzz')
   fuzz_args = ['-fsanitize=fuzzer,address,undefined', '-g']
   executable('fuzz_input',
     'fuzz/fuzz_input.c', 'src/term/input.c', core_src,
+    include_directories: [src_inc, third_party_inc],
+    link_with: third_party_lib,
+    c_args: warnings + fuzz_args,
+    link_args: fuzz_args,
+  )
+  executable('fuzz_sse',
+    'fuzz/fuzz_sse.c', 'src/net/sse.c', 'src/api/decode.c', 'src/api/types.c', core_src,
     include_directories: [src_inc, third_party_inc],
     link_with: third_party_lib,
     c_args: warnings + fuzz_args,

@@ -1,0 +1,156 @@
+"""End-to-end tests: run the real dsk binary against a local mock of the DeepSeek API.
+
+The mock serves /<scenario>/chat/completions, so each case points DEEPSEEK_BASE_URL
+at its own scenario. Every request is validated the way the real API would.
+"""
+
+import json
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+KEY = "test-key"
+hits = {}
+
+
+def chunk(delta=None, finish=None, usage=None):
+    body = {"choices": [{"index": 0, "delta": delta or {}, "finish_reason": finish}],
+            "usage": usage}
+    return "data: " + json.dumps(body) + "\n\n"
+
+
+USAGE = {"prompt_tokens": 9, "completion_tokens": 12, "prompt_cache_hit_tokens": 0,
+         "prompt_cache_miss_tokens": 9, "completion_tokens_details": {"reasoning_tokens": 4}}
+
+
+class Mock(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"  # stream until close, like a proxy would
+
+    def log_message(self, *args):
+        pass
+
+    def send(self, status, body, ctype="application/json"):
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def stream(self, parts, delay=0.0):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for p in parts:
+            self.wfile.write(p.encode())
+            self.wfile.flush()
+            if delay:
+                time.sleep(delay)
+
+    def do_POST(self):
+        scenario, _, rest = self.path.strip("/").partition("/")
+        hits[scenario] = hits.get(scenario, 0) + 1
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if rest != "chat/completions":
+            return self.send(404, '{"error":{"message":"no such route"}}')
+        if self.headers.get("Authorization") != f"Bearer {KEY}":
+            return self.send(401, '{"error":{"message":"Authentication Fails, '
+                                  'Your api key is invalid","type":"authentication_error"}}')
+        problems = []
+        if body.get("stream") is not True:
+            problems.append("stream must be true")
+        if body.get("stream_options") != {"include_usage": True}:
+            problems.append("missing stream_options.include_usage")
+        if not body.get("messages") or body["messages"][-1]["role"] != "user":
+            problems.append("last message must be from the user")
+        if problems:
+            return self.send(400, json.dumps({"error": {"message": "; ".join(problems)}}))
+        getattr(self, "scenario_" + scenario)(body)
+
+    def scenario_ok(self, body):
+        prompt = body["messages"][-1]["content"]
+        text = chunk({"role": "assistant", "content": ""})
+        text += ": keep-alive\n\n"
+        text += chunk({"reasoning_content": "Thinking about it."})
+        text += chunk({"content": "You said: "})
+        text += chunk({"content": prompt})
+        text += chunk({"content": ""}, "stop", USAGE) + "data: [DONE]\n\n"
+        # split mid-line, so the client has to reassemble events across reads
+        self.stream([text[i:i + 37] for i in range(0, len(text), 37)], delay=0.002)
+
+    def scenario_params(self, body):
+        echo = f"{body['model']} {body.get('thinking')} {body.get('reasoning_effort')}"
+        self.stream([chunk({"content": echo}), chunk({}, "stop", USAGE), "data: [DONE]\n\n"])
+
+    def scenario_flaky(self, body):
+        if hits["flaky"] == 1:
+            return self.send(503, '{"error":{"message":"Server overloaded"}}')
+        self.scenario_ok(body)
+
+    def scenario_cut(self, body):
+        self.stream([chunk({"content": "half an ans"})])  # then hang up
+
+    def scenario_slow(self, body):
+        self.stream([": waiting\n\n"] * 3 + [chunk({"content": "patience"}),
+                                            chunk({}, "stop", USAGE), "data: [DONE]\n\n"],
+                    delay=0.4)
+
+    def scenario_long(self, body):
+        self.stream([chunk({"content": "cut"}), chunk({}, "length", USAGE), "data: [DONE]\n\n"])
+
+
+def main():
+    dsk = sys.argv[1]
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Mock)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    failures = 0
+
+    def run(name, scenario, args, expect_code, out=None, err=None, key=KEY, stdin=None):
+        nonlocal failures
+        env = {"PATH": "/usr/bin:/bin", "DEEPSEEK_BASE_URL": f"{base}/{scenario}"}
+        if key:
+            env["DEEPSEEK_API_KEY"] = key
+        p = subprocess.run([dsk, *args], input=stdin, capture_output=True, text=True,
+                           env=env, timeout=30)
+        problems = []
+        if p.returncode != expect_code:
+            problems.append(f"exit {p.returncode}, wanted {expect_code}")
+        if out is not None and p.stdout != out:
+            problems.append(f"stdout {p.stdout!r}, wanted {out!r}")
+        for needle in err or []:
+            if needle not in p.stderr:
+                problems.append(f"stderr lacks {needle!r}: {p.stderr!r}")
+        if problems:
+            failures += 1
+            print(f"FAIL {name}: " + "; ".join(problems))
+        else:
+            print(f"ok   {name}")
+
+    run("streams an answer", "ok", ["-p", "héllo 🐋"], 0, out="You said: héllo 🐋\n")
+    run("verbose shows thinking and usage", "ok", ["-p", "x", "-v"], 0, out="You said: x\n",
+        err=["Thinking about it.", "9 in (0 cached)", "12 out (4 thinking)", "$"])
+    run("reads the prompt from stdin", "ok", [], 0, out="You said: piped\n", stdin="piped")
+    run("sends model and thinking options", "params",
+        ["-p", "x", "-m", "deepseek-v4-pro", "--no-think", "--effort", "low"], 0,
+        out="deepseek-v4-pro {'type': 'disabled'} low\n")
+    run("retries a 503 once", "flaky", ["-p", "again"], 0, out="You said: again\n",
+        err=["retrying in", "attempt 2 of 4"])
+    run("reports a bad key without retrying", "ok", ["-p", "x"], 1, out="",
+        err=["API key", "401", "Authentication Fails"], key="wrong")
+    run("needs a key", "ok", ["-p", "x"], 1, err=["DEEPSEEK_API_KEY"], key=None)
+    run("keeps partial output when the stream is cut", "cut", ["-p", "x"], 1,
+        out="half an ans\n", err=["ended early"])
+    run("waits through keep-alives", "slow", ["-p", "x"], 0, out="patience\n")
+    run("warns when the reply hits the length limit", "long", ["-p", "x"], 0, out="cut\n",
+        err=["stopped early (length)"])
+
+    server.shutdown()
+    if hits.get("flaky") != 2:
+        failures += 1
+        print(f"FAIL flaky scenario saw {hits.get('flaky')} requests, wanted 2")
+    sys.exit(1 if failures else 0)
+
+
+if __name__ == "__main__":
+    main()
