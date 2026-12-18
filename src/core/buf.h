@@ -1,5 +1,5 @@
-#ifndef FATHOM_CORE_BUF_H
-#define FATHOM_CORE_BUF_H
+#ifndef DSK_CORE_BUF_H
+#define DSK_CORE_BUF_H
 
 #include "core/common.h"
 #include "core/str.h"
@@ -17,7 +17,7 @@ void buf_reserve(buf *b, size_t extra);
 void buf_append(buf *b, const void *p, size_t n);
 void buf_puts(buf *b, const char *s);
 void buf_putc(buf *b, char c);
-void buf_printf(buf *b, const char *fmt, ...) FATHOM_PRINTF(2, 3);
+void buf_printf(buf *b, const char *fmt, ...) DSK_PRINTF(2, 3);
 void buf_insert(buf *b, size_t at, const void *p, size_t n);
 void buf_remove(buf *b, size_t at, size_t n);
 

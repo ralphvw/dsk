@@ -1,5 +1,5 @@
-#ifndef FATHOM_TEST_H
-#define FATHOM_TEST_H
+#ifndef DSK_TEST_H
+#define DSK_TEST_H
 
 /* A deliberately tiny test harness: CHECK macros and a runner. */
 

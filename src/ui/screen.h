@@ -1,5 +1,5 @@
-#ifndef FATHOM_UI_SCREEN_H
-#define FATHOM_UI_SCREEN_H
+#ifndef DSK_UI_SCREEN_H
+#define DSK_UI_SCREEN_H
 
 #include "core/buf.h"
 #include "core/str.h"

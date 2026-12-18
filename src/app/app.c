@@ -103,7 +103,7 @@ static void draw_centered(screen *s, int y, str text, style st) {
 }
 
 static void draw_title(app *a, int y, uint64_t now, double alpha) {
-    static const char word[] = "fathom";
+    static const char word[] = "dsk";
     const int n = (int)sizeof(word) - 1, spacing = 2;
     int x = (a->scr.cols - (n - 1) * spacing - 1) / 2;
     for (int i = 0; i < n; i++) {
@@ -440,7 +440,7 @@ static void on_quit_signal(loop *l, int signo, void *ud) {
 
 int app_run(const app_options *opts) {
     if (!term_open()) {
-        fputs("fathom: needs an interactive terminal\n", stderr);
+        fputs("dsk: needs an interactive terminal\n", stderr);
         return 1;
     }
     app a;

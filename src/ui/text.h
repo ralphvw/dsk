@@ -1,5 +1,5 @@
-#ifndef FATHOM_UI_TEXT_H
-#define FATHOM_UI_TEXT_H
+#ifndef DSK_UI_TEXT_H
+#define DSK_UI_TEXT_H
 
 #include "core/str.h"
 

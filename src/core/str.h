@@ -1,5 +1,5 @@
-#ifndef FATHOM_CORE_STR_H
-#define FATHOM_CORE_STR_H
+#ifndef DSK_CORE_STR_H
+#define DSK_CORE_STR_H
 
 #include "core/common.h"
 

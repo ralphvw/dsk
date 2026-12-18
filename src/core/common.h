@@ -1,5 +1,5 @@
-#ifndef FATHOM_CORE_COMMON_H
-#define FATHOM_CORE_COMMON_H
+#ifndef DSK_CORE_COMMON_H
+#define DSK_CORE_COMMON_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -16,9 +16,9 @@
 #define UNUSED(x)        ((void)(x))
 
 #if defined(__GNUC__) || defined(__clang__)
-#define FATHOM_PRINTF(fmt, args) __attribute__((format(printf, fmt, args)))
+#define DSK_PRINTF(fmt, args) __attribute__((format(printf, fmt, args)))
 #else
-#define FATHOM_PRINTF(fmt, args)
+#define DSK_PRINTF(fmt, args)
 #endif
 
 /* Grow a dynamic array so it holds at least `need` elements. */
@@ -40,6 +40,6 @@ char *xstrndup(const char *s, size_t n);
 
 /* Called by die() before printing, so the terminal can be restored first. */
 void set_die_hook(void (*hook)(void));
-_Noreturn void die(const char *fmt, ...) FATHOM_PRINTF(1, 2);
+_Noreturn void die(const char *fmt, ...) DSK_PRINTF(1, 2);
 
 #endif

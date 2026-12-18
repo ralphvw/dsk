@@ -1,4 +1,4 @@
-project('fathom', 'c',
+project('dsk', 'c',
   version: '0.1.0',
   meson_version: '>=1.3.0',
   default_options: [
@@ -17,7 +17,7 @@ add_project_arguments(
   '-D_DARWIN_C_SOURCE',
   '-D_DEFAULT_SOURCE',
   '-DUTF8PROC_STATIC',
-  '-DFATHOM_VERSION="@0@"'.format(meson.project_version()),
+  '-DDSK_VERSION="@0@"'.format(meson.project_version()),
   language: 'c',
 )
 
@@ -67,32 +67,32 @@ lib_src = core_src + files(
   'src/ui/whale.c',
 )
 
-fathom_lib = static_library('fathom', lib_src,
+dsk_lib = static_library('dsk', lib_src,
   include_directories: [src_inc, third_party_inc],
   link_with: third_party_lib,
   dependencies: m_dep,
   c_args: warnings,
 )
-fathom_dep = declare_dependency(
+dsk_dep = declare_dependency(
   include_directories: [src_inc, third_party_inc],
-  link_with: [fathom_lib, third_party_lib],
+  link_with: [dsk_lib, third_party_lib],
   dependencies: m_dep,
 )
 
-executable('fathom', 'src/main.c', 'src/app/app.c',
-  dependencies: fathom_dep,
+executable('dsk', 'src/main.c', 'src/app/app.c',
+  dependencies: dsk_dep,
   c_args: warnings,
   install: true,
 )
 
 executable('whale-preview', 'tools/whale_preview.c',
-  dependencies: fathom_dep,
+  dependencies: dsk_dep,
   c_args: warnings,
 )
 
 foreach t : ['core', 'input', 'editor', 'text', 'loop', 'screen']
   test(t, executable('test_' + t, 'tests/test_' + t + '.c',
-    dependencies: fathom_dep,
+    dependencies: dsk_dep,
     c_args: warnings,
   ))
 endforeach

@@ -10,11 +10,11 @@
 
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
-#define FATHOM_ASAN 1
+#define DSK_ASAN 1
 #endif
 #endif
 #if defined(__SANITIZE_ADDRESS__)
-#define FATHOM_ASAN 1
+#define DSK_ASAN 1
 #endif
 
 /* alt screen, no autowrap, hide cursor, bracketed paste, kitty keys (disambiguate), clear */
@@ -86,7 +86,7 @@ static void on_exit_restore(void) {
     term_close();
 }
 
-#ifndef FATHOM_ASAN
+#ifndef DSK_ASAN
 static void on_crash(int signo) {
     term_close();
     signal(signo, SIG_DFL);
@@ -99,7 +99,7 @@ static void install_hooks(void) {
     g_hooks_installed = true;
     atexit(on_exit_restore);
     set_die_hook(on_exit_restore);
-#ifndef FATHOM_ASAN
+#ifndef DSK_ASAN
     const int sigs[] = {SIGSEGV, SIGBUS, SIGABRT, SIGFPE, SIGILL};
     for (size_t i = 0; i < ARRAY_LEN(sigs); i++)
         signal(sigs[i], on_crash);

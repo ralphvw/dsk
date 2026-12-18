@@ -1,5 +1,5 @@
-#ifndef FATHOM_UI_ANIM_H
-#define FATHOM_UI_ANIM_H
+#ifndef DSK_UI_ANIM_H
+#define DSK_UI_ANIM_H
 
 #include "core/common.h"
 

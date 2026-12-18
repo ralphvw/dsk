@@ -1,5 +1,5 @@
-#ifndef FATHOM_CORE_UTF8_H
-#define FATHOM_CORE_UTF8_H
+#ifndef DSK_CORE_UTF8_H
+#define DSK_CORE_UTF8_H
 
 #include "core/str.h"
 

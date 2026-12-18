@@ -1,5 +1,5 @@
-#ifndef FATHOM_UI_WHALE_H
-#define FATHOM_UI_WHALE_H
+#ifndef DSK_UI_WHALE_H
+#define DSK_UI_WHALE_H
 
 #include "ui/screen.h"
 

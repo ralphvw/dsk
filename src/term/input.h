@@ -1,5 +1,5 @@
-#ifndef FATHOM_TERM_INPUT_H
-#define FATHOM_TERM_INPUT_H
+#ifndef DSK_TERM_INPUT_H
+#define DSK_TERM_INPUT_H
 
 #include "core/buf.h"
 #include "core/str.h"

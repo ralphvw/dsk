@@ -1,5 +1,5 @@
-#ifndef FATHOM_APP_APP_H
-#define FATHOM_APP_APP_H
+#ifndef DSK_APP_APP_H
+#define DSK_APP_APP_H
 
 #include "core/common.h"
 

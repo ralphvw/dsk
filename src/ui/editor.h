@@ -1,5 +1,5 @@
-#ifndef FATHOM_UI_EDITOR_H
-#define FATHOM_UI_EDITOR_H
+#ifndef DSK_UI_EDITOR_H
+#define DSK_UI_EDITOR_H
 
 #include "core/buf.h"
 #include "term/input.h"

@@ -4,7 +4,7 @@
 #include <string.h>
 
 static void usage(FILE *f) {
-    fputs("usage: fathom [--keys] [--version] [--help]\n"
+    fputs("usage: dsk [--keys] [--version] [--help]\n"
           "\n"
           "  --keys     show how key presses decode, for debugging terminals\n"
           "  --version  print the version\n",
@@ -17,13 +17,13 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--keys")) {
             opts.debug_keys = true;
         } else if (!strcmp(argv[i], "--version")) {
-            puts("fathom " FATHOM_VERSION);
+            puts("dsk " DSK_VERSION);
             return 0;
         } else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
             usage(stdout);
             return 0;
         } else {
-            fprintf(stderr, "fathom: unknown option '%s'\n", argv[i]);
+            fprintf(stderr, "dsk: unknown option '%s'\n", argv[i]);
             usage(stderr);
             return 2;
         }
