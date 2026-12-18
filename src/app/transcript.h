@@ -14,7 +14,15 @@
 
 #define UI_MARGIN 2
 
-typedef enum { ENTRY_USER, ENTRY_ASSISTANT, ENTRY_TOOL, ENTRY_NOTE, ENTRY_ERROR } entry_kind;
+typedef enum {
+    ENTRY_USER,
+    ENTRY_ASSISTANT,
+    ENTRY_TOOL,
+    ENTRY_NOTE,    /* a line from dsk itself */
+    ENTRY_INFO,    /* dsk's own markdown, like /help */
+    ENTRY_COMPACT, /* the conversation being summarized, then how it went */
+    ENTRY_ERROR,
+} entry_kind;
 
 typedef enum {
     TOOL_PLANNED, /* waiting its turn */
@@ -71,6 +79,7 @@ typedef struct {
     int x;
     bool cursor; /* the streaming caret goes after the text */
     uint64_t since;
+    str word; /* LINE_SHIMMER: what's happening */
     str mark; /* drawn in the left margin, like the › before a prompt */
     style mark_st;
     const rdoc *doc; /* LINE_RICH: which line of which document */
@@ -96,6 +105,7 @@ void transcript_free(transcript *t);
 
 entry *transcript_add(transcript *t, entry_kind kind, str text, uint64_t now);
 void transcript_drop_last(transcript *t);
+void transcript_clear(transcript *t);
 
 /* Show code, a diff or output under a tool entry, cut to a sensible length. */
 void entry_set_detail(entry *e, tool_show show, str text, const char *lang);

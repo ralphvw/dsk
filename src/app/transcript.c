@@ -51,6 +51,13 @@ void transcript_drop_last(transcript *t) {
     if (t->n) entry_free(&t->entries[--t->n]);
 }
 
+void transcript_clear(transcript *t) {
+    while (t->n)
+        transcript_drop_last(t);
+    t->scroll = 0;
+    t->ask.active = false;
+}
+
 void entry_set_detail(entry *e, tool_show show, str text, const char *lang) {
     buf_clear(&e->detail);
     e->detail_more = 0;
@@ -146,6 +153,7 @@ static void layout_assistant(transcript *t, entry *e, int x, int width) {
     if (e->live && !words) {
         add_row(t, (row){.kind = LINE_SHIMMER,
                          .x = x,
+                         .word = S("thinking"),
                          .since = e->think_start,
                          .text = e->status[0] ? str_from(e->status) : S("")});
         if (e->reasoning.len) layout_reasoning(t, e, x, width, dim);
@@ -212,6 +220,18 @@ static void layout_entry(transcript *t, size_t index, int width, uint64_t now) {
         add_wrapped(t, buf_str(&e->text), STYLE_FG(color_mix(THEME_FAINT, THEME_SECONDARY, k)), x,
                     width);
         break;
+    case ENTRY_INFO: add_doc(t, entry_doc(e, width), x); break;
+    case ENTRY_COMPACT:
+        if (e->live)
+            add_row(t, (row){.kind = LINE_SHIMMER,
+                             .x = x,
+                             .word = S("compacting"),
+                             .since = e->think_start,
+                             .text = str_from(e->status)});
+        else
+            add_wrapped(t, buf_str(&e->text), STYLE_FG(color_mix(THEME_FAINT, THEME_TERTIARY, k)),
+                        x, width);
+        break;
     case ENTRY_ERROR:
         add_wrapped(t, buf_str(&e->text), STYLE_FG(color_mix(THEME_FAINT, THEME_ERROR, k)), x,
                     width);
@@ -223,14 +243,14 @@ static void layout_entry(transcript *t, size_t index, int width, uint64_t now) {
 
 /* "thinking", with a soft highlight sweeping across it. */
 static void draw_shimmer(screen *s, const row *r, int y, uint64_t now) {
-    static const char word[] = "thinking";
+    str word = r->word;
     double t = (double)(now - r->since) / 1000.0;
-    double head = fmod(t * 9.0, (double)sizeof(word) + 8.0) - 4.0;
+    double head = fmod(t * 9.0, (double)word.n + 9.0) - 4.0;
     int x = r->x;
-    for (int i = 0; i < (int)sizeof(word) - 1; i++) {
+    for (int i = 0; i < (int)word.n; i++) {
         double d = i - head;
         uint32_t c = color_mix(THEME_TERTIARY, THEME_ACCENT_HI, exp(-d * d / 3.0));
-        screen_put(s, x++, y, str_make(&word[i], 1), 1, STYLE_FG(c));
+        screen_put(s, x++, y, str_make(&word.p[i], 1), 1, STYLE_FG(c));
     }
     if (r->text.n) screen_text(s, x + 3, y, r->text, STYLE_FG(THEME_TERTIARY), s->cols);
 }

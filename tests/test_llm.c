@@ -1,6 +1,5 @@
-#include "api/decode.h"
-#include "api/pricing.h"
-#include "api/request.h"
+#include "llm/deepseek/deepseek.h"
+#include "llm/llm.h"
 #include "test.h"
 #include "yyjson.h"
 
@@ -12,33 +11,33 @@
 typedef struct {
     buf reasoning, content, tools, log;
     int dones, errors, usages;
-    ds_usage usage;
-    ds_message message;
+    llm_usage usage;
+    llm_message message;
     char finish[32];
 } sink;
 
-static void on_event(const ds_event *ev, void *ud) {
+static void on_event(const llm_event *ev, void *ud) {
     sink *s = ud;
     switch (ev->kind) {
-    case DS_EV_REASONING: buf_append_str(&s->reasoning, ev->text); break;
-    case DS_EV_CONTENT: buf_append_str(&s->content, ev->text); break;
-    case DS_EV_TOOL_CALL:
+    case LLM_EV_REASONING: buf_append_str(&s->reasoning, ev->text); break;
+    case LLM_EV_CONTENT: buf_append_str(&s->content, ev->text); break;
+    case LLM_EV_TOOL_CALL:
         buf_printf(&s->tools, "%d:%.*s ", ev->index, (int)ev->text.n, ev->text.p);
         break;
-    case DS_EV_USAGE:
+    case LLM_EV_USAGE:
         s->usages++;
         s->usage = *ev->usage;
         break;
-    case DS_EV_DONE:
+    case LLM_EV_DONE:
         s->dones++;
-        s->message = ds_message_clone(ev->message);
+        s->message = llm_message_clone(ev->message);
         snprintf(s->finish, sizeof(s->finish), "%s", ev->finish_reason);
         break;
-    case DS_EV_ERROR:
+    case LLM_EV_ERROR:
         s->errors++;
         buf_append_str(&s->log, ev->text);
         break;
-    case DS_EV_RETRY: break;
+    case LLM_EV_RETRY: break;
     }
 }
 
@@ -47,7 +46,7 @@ static void sink_free(sink *s) {
     buf_free(&s->content);
     buf_free(&s->tools);
     buf_free(&s->log);
-    ds_message_free(&s->message);
+    llm_message_free(&s->message);
 }
 
 static void decode(sink *s, const char *stream, size_t chunk) {
@@ -86,13 +85,13 @@ static void streams_thinking_and_answer(void) {
         CHECK_EQ(s.dones, 1);
         CHECK_EQ(s.errors, 0);
         CHECK_EQ(s.usages, 1);
-        CHECK_EQ(s.usage.prompt, 7);
-        CHECK_EQ(s.usage.cache_hit, 3);
-        CHECK_EQ(s.usage.cache_miss, 4);
+        CHECK_EQ(s.usage.input, 7);
+        CHECK_EQ(s.usage.cached, 3);
+        CHECK_EQ(s.usage.output, 11);
         CHECK_EQ(s.usage.reasoning, 5);
         CHECK_STR(str_from(s.message.content), "Hello! é");
         CHECK_STR(str_from(s.message.reasoning), "Let me think.");
-        CHECK_EQ(s.message.role, DS_ASSISTANT);
+        CHECK_EQ(s.message.role, LLM_ASSISTANT);
         CHECK_STR(str_from(s.finish), "stop");
         sink_free(&s);
     }
@@ -157,13 +156,24 @@ static void detects_broken_streams(void) {
 
 static void error_messages(void) {
     buf b = {0};
-    ds_error_message(401, S("{\"error\":{\"message\":\"Authentication Fails\"}}"), &b);
+    CHECK_EQ(ds_error_message(401, S("{\"error\":{\"message\":\"Authentication Fails\"}}"), &b),
+             LLM_ERR_AUTH);
     CHECK(strstr(b.data, "API key") && strstr(b.data, "401") &&
           strstr(b.data, "Authentication Fails"));
-    ds_error_message(503, S("<html>bad gateway</html>"), &b);
+    CHECK_EQ(ds_error_message(503, S("<html>bad gateway</html>"), &b), LLM_ERR_OVERLOADED);
     CHECK(strstr(b.data, "overloaded") && strstr(b.data, "503"));
-    ds_error_message(418, S(""), &b);
+    CHECK_EQ(ds_error_message(418, S(""), &b), LLM_ERR_OTHER);
     CHECK(strstr(b.data, "418") != NULL);
+    CHECK_EQ(ds_error_message(402, S(""), &b), LLM_ERR_BILLING);
+    CHECK_EQ(ds_error_message(429, S(""), &b), LLM_ERR_RATE);
+    /* an overflowing conversation is worth telling apart: it can be compacted */
+    CHECK_EQ(ds_error_message(400,
+                              S("{\"error\":{\"message\":\"This model's maximum context length "
+                                "is 1000000 tokens. However, you requested 1200000 tokens.\"}}"),
+                              &b),
+             LLM_ERR_CONTEXT);
+    CHECK_EQ(ds_error_message(400, S("{\"error\":{\"message\":\"Invalid Format\"}}"), &b),
+             LLM_ERR_BAD_REQUEST);
     buf_free(&b);
 }
 
@@ -174,15 +184,15 @@ static yyjson_val *at(yyjson_val *v, const char *path) {
 }
 
 static void builds_requests(void) {
-    ds_tool_call call = {"call_1", "bash", "{\"cmd\":\"ls\"}"};
-    ds_message msgs[] = {
-        {.role = DS_SYSTEM, .content = "be brief"},
-        {.role = DS_USER, .content = "hi"},
-        {.role = DS_ASSISTANT, .reasoning = "hmm", .tool_calls = &call, .ntool_calls = 1},
-        {.role = DS_TOOL, .content = "a.c", .tool_call_id = "call_1"},
+    llm_tool_call call = {"call_1", "bash", "{\"cmd\":\"ls\"}"};
+    llm_message msgs[] = {
+        {.role = LLM_SYSTEM, .content = "be brief"},
+        {.role = LLM_USER, .content = "hi"},
+        {.role = LLM_ASSISTANT, .reasoning = "hmm", .tool_calls = &call, .ntool_calls = 1},
+        {.role = LLM_TOOL, .content = "a.c", .tool_call_id = "call_1"},
     };
-    ds_params p = {
-        .model = "deepseek-v4-pro", .thinking = DS_THINK_OFF, .effort = "low", .max_tokens = 100};
+    llm_params p = {
+        .model = "deepseek-v4-pro", .thinking = LLM_THINK_OFF, .effort = "low", .max_tokens = 100};
     size_t len;
     char *json = ds_build_request(&p, msgs, ARRAY_LEN(msgs), &len);
     yyjson_doc *doc = yyjson_read(json, len, 0);
@@ -204,13 +214,21 @@ static void builds_requests(void) {
     free(json);
 
     /* with tools, earlier chain of thought must travel back */
-    p = (ds_params){.tools_json = "[{\"type\":\"function\",\"function\":{\"name\":\"bash\"}}]"};
+    llm_tool tools[] = {
+        {"bash", "Run a command",
+         "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}}}"}};
+    p = (llm_params){.tools = tools, .ntools = 1};
     json = ds_build_request(&p, msgs, ARRAY_LEN(msgs), &len);
     doc = yyjson_read(json, len, 0);
     root = yyjson_doc_get_root(doc);
-    CHECK_STR(str_from(yyjson_get_str(at(root, "/model"))), DS_DEFAULT_MODEL);
+    CHECK_STR(str_from(yyjson_get_str(at(root, "/model"))), LLM_DEFAULT_MODEL);
     CHECK_STR(str_from(yyjson_get_str(at(root, "/messages/2/reasoning_content"))), "hmm");
+    CHECK_STR(str_from(yyjson_get_str(at(root, "/tools/0/type"))), "function");
     CHECK_STR(str_from(yyjson_get_str(at(root, "/tools/0/function/name"))), "bash");
+    CHECK_STR(str_from(yyjson_get_str(at(root, "/tools/0/function/description"))), "Run a command");
+    CHECK_STR(
+        str_from(yyjson_get_str(at(root, "/tools/0/function/parameters/properties/command/type"))),
+        "string");
     CHECK(at(root, "/thinking") == NULL);
     yyjson_doc_free(doc);
     free(json);
@@ -224,9 +242,10 @@ static void builds_requests(void) {
     yyjson_doc_free(doc);
     free(json);
 
-    p.tools_json = "{not json";
+    /* a schema that isn't a JSON object can't be sent */
+    tools[0].schema = "{not json";
     CHECK(ds_build_request(&p, msgs, 1, &len) == NULL);
-    p.tools_json = "{}";
+    tools[0].schema = "[]";
     CHECK(ds_build_request(&p, msgs, 1, &len) == NULL);
 }
 
@@ -246,15 +265,48 @@ static void prices(void) {
     CHECK(ds_is_peak(utc(2026, 12, 18, 9)));
     CHECK(!ds_is_peak(utc(2026, 12, 18, 10)));
 
-    ds_usage million_miss = {.prompt = 1000000, .cache_miss = 1000000};
+    llm_usage million_miss = {.input = 1000000};
     double peak = ds_cost("deepseek-flash", &million_miss, wed_peak);
     double off = ds_cost("deepseek-flash", &million_miss, sat);
     CHECK(peak > 0.2999 && peak < 0.3001);
     CHECK(off > 0.1499 && off < 0.1501);
-    ds_usage out = {.completion = 1000000};
+    llm_usage out = {.output = 1000000};
     double pro = ds_cost("deepseek-v4-pro", &out, wed_peak);
     CHECK(pro > 3.959 && pro < 3.961);
     CHECK(ds_cost("gpt-9", &out, wed_peak) < 0);
+    /* cached input is billed at the cache rate */
+    llm_usage hits = {.input = 1000000, .cached = 1000000};
+    CHECK(ds_cost("deepseek-flash", &hits, wed_peak) < peak / 10);
+    CHECK(llm_cost("deepseek-flash", &million_miss, wed_peak) == peak);
+}
+
+/* ---- the model layer ------------------------------------------------------ */
+
+static void registry(void) {
+    size_t n;
+    const llm_model *models = llm_models(&n);
+    CHECK(n >= 2);
+    for (size_t i = 0; i < n; i++) {
+        CHECK(llm_provider_find(models[i].provider) != NULL);
+        CHECK(models[i].context > 0);
+    }
+    CHECK(llm_model_find(LLM_DEFAULT_MODEL) != NULL);
+    CHECK(llm_model_find("nope") == NULL);
+    CHECK(llm_provider_for("deepseek-v4-pro") == &LLM_DEEPSEEK);
+    CHECK(llm_provider_for("some-future-model") == &LLM_DEEPSEEK); /* the default */
+    CHECK_STR(str_from(LLM_DEEPSEEK.key_env), "DEEPSEEK_API_KEY");
+
+    llm_tool_call call = {"id", "bash", "{}"};
+    llm_message m = {.role = LLM_TOOL,
+                     .content = "x",
+                     .tool_calls = &call,
+                     .ntool_calls = 1,
+                     .summary = "exit 0",
+                     .is_error = true};
+    llm_message c = llm_message_clone(&m);
+    CHECK_STR(str_from(c.summary), "exit 0");
+    CHECK(c.is_error && c.ntool_calls == 1 && c.tool_calls[0].name != call.name);
+    llm_message_free(&c);
 }
 
 int main(void) {
@@ -264,5 +316,6 @@ int main(void) {
     RUN(error_messages);
     RUN(builds_requests);
     RUN(prices);
+    RUN(registry);
     return TEST_EXIT();
 }

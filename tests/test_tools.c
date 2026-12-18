@@ -69,10 +69,30 @@ static bool contains(str hay, const char *needle) {
 }
 
 static void definitions(void) {
-    const char *json = tools_json();
-    CHECK(json && json[0] == '[');
-    CHECK(strstr(json, "\"read_file\"") && strstr(json, "\"bash\"") && strstr(json, "\"grep\""));
-    CHECK(tools_json() == json); /* built once */
+    size_t nspecs;
+    const tool_spec *specs = tool_specs(&nspecs);
+    CHECK_EQ(nspecs, 6);
+    for (size_t i = 0; i < nspecs; i++) { /* every schema is a JSON object */
+        yyjson_doc *doc = yyjson_read(specs[i].schema, strlen(specs[i].schema), 0);
+        CHECK(doc && yyjson_is_obj(yyjson_doc_get_root(doc)) && specs[i].description[0]);
+        yyjson_doc_free(doc);
+    }
+    CHECK_STR(str_from(specs[0].name), "read_file");
+    CHECK_STR(str_from(specs[nspecs - 1].name), "bash");
+
+    /* a call's header from its arguments alone */
+    char verb[16];
+    buf subject = {0};
+    tool_describe(S("edit_file"), S("{\"path\":\"src/a.c\",\"old_string\":\"x\"}"), verb, &subject);
+    CHECK_STR(str_from(verb), "Edit");
+    CHECK_STR(buf_str(&subject), "src/a.c");
+    tool_describe(S("bash"), S("{\"command\":\"make test\"}"), verb, &subject);
+    CHECK_STR(str_from(verb), "Run");
+    CHECK_STR(buf_str(&subject), "make test");
+    tool_describe(S("teleport"), S("{not json"), verb, &subject);
+    CHECK_STR(str_from(verb), "Use");
+    CHECK_STR(buf_str(&subject), "teleport");
+    buf_free(&subject);
 
     tool_job *job = prepare("teleport", "{}");
     CHECK(tool_finished(job) && tool_result_of(job)->is_error);

@@ -59,11 +59,13 @@ core_src = files(
 )
 lib_src = core_src + files(
   'src/agent/agent.c',
-  'src/api/client.c',
-  'src/api/decode.c',
-  'src/api/pricing.c',
-  'src/api/request.c',
-  'src/api/types.c',
+  'src/app/commands.c',
+  'src/llm/deepseek/client.c',
+  'src/llm/deepseek/decode.c',
+  'src/llm/deepseek/pricing.c',
+  'src/llm/deepseek/request.c',
+  'src/llm/llm.c',
+  'src/llm/message.c',
   'src/loop/loop.c',
   'src/net/http.c',
   'src/net/sse.c',
@@ -71,6 +73,7 @@ lib_src = core_src + files(
   'src/render/markdown.c',
   'src/render/math.c',
   'src/render/rich.c',
+  'src/session/session.c',
   'src/tools/bash.c',
   'src/tools/diff.c',
   'src/tools/fs.c',
@@ -97,7 +100,7 @@ dsk_dep = declare_dependency(
 )
 
 dsk_exe = executable('dsk',
-  'src/main.c', 'src/app/app.c',
+  'src/main.c', 'src/app/app.c', 'src/app/picker.c', 'src/app/resume.c',
   'src/app/pulse.c',
   'src/app/transcript.c', 'src/app/config.c', 'src/app/headless.c',
   dependencies: dsk_dep,
@@ -115,7 +118,7 @@ executable('md-preview', 'tools/md_preview.c',
   c_args: warnings,
 )
 
-foreach t : ['core', 'input', 'editor', 'text', 'loop', 'screen', 'sse', 'api', 'markdown', 'tools']
+foreach t : ['core', 'input', 'editor', 'text', 'loop', 'screen', 'sse', 'llm', 'markdown', 'tools', 'session']
   test(t, executable('test_' + t, 'tests/test_' + t + '.c',
     dependencies: dsk_dep,
     c_args: warnings,
@@ -158,8 +161,18 @@ if get_option('fuzz')
     c_args: warnings + fuzz_args,
     link_args: fuzz_args,
   )
+  executable('fuzz_session',
+    'fuzz/fuzz_session.c', 'src/session/session.c', 'src/agent/agent.c', 'src/llm/message.c',
+    'src/tools/tool.c', 'src/tools/fs.c', 'src/tools/bash.c', 'src/tools/diff.c',
+    'src/loop/loop.c', core_src,
+    include_directories: [src_inc, third_party_inc],
+    link_with: third_party_lib,
+    c_args: warnings + fuzz_args,
+    link_args: fuzz_args,
+  )
   executable('fuzz_sse',
-    'fuzz/fuzz_sse.c', 'src/net/sse.c', 'src/api/decode.c', 'src/api/types.c', core_src,
+    'fuzz/fuzz_sse.c', 'src/net/sse.c', 'src/llm/deepseek/decode.c', 'src/llm/message.c',
+    core_src,
     include_directories: [src_inc, third_party_inc],
     link_with: third_party_lib,
     c_args: warnings + fuzz_args,

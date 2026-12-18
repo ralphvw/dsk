@@ -160,6 +160,34 @@ class Mock(BaseHTTPRequestHandler):
     def scenario_long(self, body):
         self.stream([chunk({"content": "cut"}), chunk({}, "length", USAGE), "data: [DONE]\n\n"])
 
+    def say(self, text):
+        self.stream([chunk({"content": text}), chunk({}, "stop", USAGE), "data: [DONE]\n\n"])
+
+    def scenario_memory(self, body):
+        """Says what it remembers: every user message so far, in order."""
+        msgs = body["messages"]
+        users = [m["content"] for m in msgs if m["role"] == "user"]
+        replied = sum(1 for m in msgs if m["role"] == "assistant")
+        self.say(f"I see {len(users)}: {' | '.join(users)} ({replied} replies)")
+
+    def scenario_overflow(self, body):
+        """Overflows on the second request of a tool turn, until the conversation is summarized."""
+        msgs = body["messages"]
+        last = msgs[-1]
+        if last["role"] == "user" and "write a summary of this conversation" in last["content"]:
+            seen = [m["role"] for m in msgs[1:-1]]
+            return self.say(f"SUMMARY-OK of {','.join(seen)}")
+        if "SUMMARY-OK" in msgs[0]["content"]:
+            after = [m["role"] + (":nudge" if "compacted while you were working" in
+                                  (m.get("content") or "") else "") for m in msgs[1:]]
+            return self.say("continued from the summary; then " + ",".join(after))
+        if any(m["role"] == "tool" for m in msgs):
+            return self.send(400, json.dumps({"error": {"message": "This model's maximum "
+                             "context length is 1000000 tokens. However, you requested 1300000 "
+                             "tokens. Please reduce the length of the messages.",
+                             "type": "invalid_request_error"}}))
+        self.ask_tool("read_file", {"path": "hello.txt"})
+
 
 def check_tool_turns(msgs):
     """Every tool call must be answered, and thinking must be sent back alongside tools."""
@@ -179,6 +207,8 @@ def check_tool_turns(msgs):
 
 def main():
     dsk = os.path.abspath(sys.argv[1])
+    home_dir = tempfile.TemporaryDirectory()
+    home = home_dir.name
     server = ThreadingHTTPServer(("127.0.0.1", 0), Mock)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_port}"
@@ -187,7 +217,8 @@ def main():
     def run(name, scenario, args, expect_code, out=None, err=None, key=KEY, stdin=None,
             cwd=None, out_has=None, check=None):
         nonlocal failures
-        env = {"PATH": "/usr/bin:/bin", "DEEPSEEK_BASE_URL": f"{base}/{scenario}"}
+        env = {"PATH": "/usr/bin:/bin", "DEEPSEEK_BASE_URL": f"{base}/{scenario}",
+               "DSK_HOME": home}
         if key:
             env["DEEPSEEK_API_KEY"] = key
         p = subprocess.run([dsk, *args], input=stdin, capture_output=True, text=True,
@@ -205,11 +236,14 @@ def main():
         for needle in err or []:
             if needle not in p.stderr:
                 problems.append(f"stderr lacks {needle!r}: {p.stderr!r}")
+        if "not saved" in p.stderr:
+            problems.append(f"the session wasn't saved: {p.stderr!r}")
         if problems:
             failures += 1
             print(f"FAIL {name}: " + "; ".join(problems))
         else:
             print(f"ok   {name}")
+        return p
 
     run("streams an answer", "ok", ["-p", "héllo 🐋"], 0, out="You said: héllo 🐋\n")
     run("verbose shows thinking and usage", "ok", ["-p", "x", "-v"], 0, out="You said: x\n",
@@ -255,7 +289,45 @@ def main():
         run("keeps going over several rounds of tools", "two", ["-p", "go", "-v"], 0, cwd=work,
             out_has=["done after 3 results"], err=["Find", "Read", "Search", "36 out"])
 
+    with tempfile.TemporaryDirectory() as work:
+        def sessions():
+            """This folder's sessions: they're kept per project, /a/b in -a-b."""
+            project = os.path.join(home, "sessions", os.path.realpath(work).replace("/", "-"))
+            if not os.path.isdir(project):
+                return []
+            return [os.path.join(project, f) for f in os.listdir(project) if f.endswith(".jsonl")]
+
+        run("has nothing to continue in a new folder", "memory", ["-c", "-p", "x"], 1, cwd=work,
+            err=["no earlier conversation"])
+        first = run("saves the conversation", "memory", ["-p", "first", "-v"], 0, cwd=work,
+                    out="I see 1: first (0 replies)\n",
+                    check=lambda: len(sessions()) == 1 and
+                    oct(os.stat(sessions()[0]).st_mode & 0o777) == "0o600")
+        run("continues the latest one with -c", "memory", ["-c", "-p", "second"], 0, cwd=work,
+            out="I see 2: first | second (1 replies)\n", check=lambda: len(sessions()) == 1)
+        sid = first.stderr.strip().splitlines()[-1]
+        run("resumes one by id with -r", "memory", ["-r", sid[:-2], "-p", "third"], 0, cwd=work,
+            out="I see 3: first | second | third (2 replies)\n")
+        run("starts a new one without flags", "memory", ["-p", "fresh"], 0, cwd=work,
+            out="I see 1: fresh (0 replies)\n", check=lambda: len(sessions()) == 2)
+        run("says when there's no such session", "memory", ["-r", "nope", "-p", "x"], 1,
+            cwd=work, err=["no session \"nope\""])
+        with open(sessions()[0], "a") as f:
+            f.write('{"type":"message","role":"user","content":"torn')  # a crash mid-write
+        run("survives a torn last line", "memory", ["-r", sid, "-p", "fourth"], 0, cwd=work,
+            out_has=["I see 4: first | second | third | fourth"])
+
+    with tempfile.TemporaryDirectory() as work:
+        with open(os.path.join(work, "hello.txt"), "w") as f:
+            f.write("hi\n")
+        run("summarizes and carries on when the context overflows", "overflow", ["-p", "look"], 0,
+            cwd=work, err=["summarizing it first"],
+            out_has=["continued from the summary; then user:nudge"])
+        run("keeps the summary for next time", "overflow", ["-c", "-p", "more"], 0, cwd=work,
+            out_has=["continued from the summary; then user:nudge,assistant,user"])
+
     server.shutdown()
+    home_dir.cleanup()
     if hits.get("flaky") != 2:
         failures += 1
         print(f"FAIL flaky scenario saw {hits.get('flaky')} requests, wanted 2")

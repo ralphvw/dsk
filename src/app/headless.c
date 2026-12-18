@@ -1,7 +1,7 @@
 #include "app/headless.h"
 
 #include "agent/agent.h"
-#include "api/pricing.h"
+#include "session/session.h"
 
 #include <signal.h>
 #include <stdio.h>
@@ -17,11 +17,12 @@ typedef struct {
     loop *loop;
     const dsk_config *cfg;
     agent *agent;
+    session *session;
     bool verbose;
     bool color; /* stderr is a terminal */
     bool in_reasoning;
     char last_out;
-    ds_usage total;
+    llm_usage total;
     bool have_usage;
     int exit_code;
 } run;
@@ -48,24 +49,30 @@ static void end_line(run *r) {
 }
 
 static void print_usage(run *r) {
-    const ds_usage *u = &r->total;
-    double cost = ds_cost(r->cfg->model, u, time(NULL));
+    const llm_usage *u = &r->total;
+    double cost = llm_cost(r->cfg->model, u, time(NULL));
     char line[200];
-    int n = snprintf(line, sizeof(line), "%ld in (%ld cached) · %ld out (%ld thinking)", u->prompt,
-                     u->cache_hit, u->completion, u->reasoning);
+    int n = snprintf(line, sizeof(line), "%ld in (%ld cached) · %ld out (%ld thinking)", u->input,
+                     u->cached, u->output, u->reasoning);
     if (cost >= 0.0 && n > 0 && (size_t)n < sizeof(line))
         snprintf(line + n, sizeof(line) - (size_t)n, " · $%.4f", cost);
     err_style(r, "2", str_from(line));
     fputc('\n', stderr);
 }
 
-static void add_usage(run *r, const ds_usage *u) {
-    r->total.prompt += u->prompt;
-    r->total.completion += u->completion;
-    r->total.cache_hit += u->cache_hit;
-    r->total.cache_miss += u->cache_miss;
+static void add_usage(run *r, const llm_usage *u) {
+    r->total.input += u->input;
+    r->total.cached += u->cached;
+    r->total.output += u->output;
     r->total.reasoning += u->reasoning;
     r->have_usage = true;
+}
+
+/* Save what's new in the conversation. */
+static void save(run *r) {
+    size_t n;
+    const llm_message *h = agent_history(r->agent, &n);
+    session_follow(r->session, h, n);
 }
 
 static void on_event(const ag_event *ev, void *ud) {
@@ -97,6 +104,7 @@ static void on_event(const ag_event *ev, void *ud) {
             fprintf(stderr, "dsk: the reply stopped early (%s)\n", ev->finish_reason);
         }
         if (ev->usage) add_usage(r, ev->usage);
+        save(r);
         break;
     case AG_TOOL: {
         end_line(r);
@@ -118,6 +126,18 @@ static void on_event(const ag_event *ev, void *ud) {
         err_style(r, res->is_error ? "31" : "2", S("  "));
         err_style(r, res->is_error ? "31" : "2", buf_str(&res->summary));
         fputc('\n', stderr);
+        save(r);
+        break;
+    }
+    case AG_COMPACT:
+        end_line(r);
+        err_style(r, "2", S("dsk: the conversation is nearly too long; summarizing it first\n"));
+        break;
+    case AG_COMPACTED: {
+        if (ev->usage) add_usage(r, ev->usage);
+        size_t n;
+        agent_history(r->agent, &n);
+        session_compacted(r->session, agent_summary(r->agent), n);
         break;
     }
     case AG_ERROR:
@@ -129,9 +149,16 @@ static void on_event(const ag_event *ev, void *ud) {
     case AG_DONE:
         end_reasoning(r);
         end_line(r);
+        save(r);
         if (ev->reason == AG_END_LIMIT)
             fputs("dsk: stopped after too many tool rounds in one turn\n", stderr);
         if (r->verbose && r->have_usage) print_usage(r);
+        if (session_error(r->session)) {
+            fprintf(stderr, "dsk: not saved: %s\n", session_error(r->session));
+        } else if (r->verbose) {
+            err_style(r, "2", str_from(session_id(r->session)));
+            fputc('\n', stderr);
+        }
         loop_stop(r->loop);
         break;
     }
@@ -154,9 +181,15 @@ static bool read_all(FILE *f, buf *out) {
 }
 
 int headless_run(const dsk_config *cfg, const char *prompt, const headless_options *opts) {
-    if (!cfg->api_key) {
-        fputs("dsk: set DEEPSEEK_API_KEY to your DeepSeek API key\n", stderr);
+    const llm_provider *provider = llm_provider_for(cfg->model);
+    llm_config lc = config_provider(provider);
+    if (!lc.api_key) {
+        fprintf(stderr, "dsk: set %s to your %s API key\n", provider->key_env, provider->label);
         return 1;
+    }
+    if (opts->resume.pick) {
+        fputs("dsk: with -p, -r needs the id of the session to continue\n", stderr);
+        return 2;
     }
     buf text = {0};
     if (!strcmp(prompt, "-")) {
@@ -174,25 +207,47 @@ int headless_run(const dsk_config *cfg, const char *prompt, const headless_optio
         return 2;
     }
 
+    session_data saved;
+    buf err = {0};
     run r = {.cfg = cfg, .verbose = opts->verbose, .color = isatty(STDERR_FILENO)};
+    r.session = resume_open(".", cfg->model, &opts->resume, &saved, &err);
+    if (!r.session) {
+        fprintf(stderr, "dsk: %s\n", err.data);
+        buf_free(&err);
+        buf_free(&text);
+        return 1;
+    }
     r.loop = loop_new();
-    ds_client *client = ds_client_new(r.loop, &(ds_config){cfg->api_key, cfg->base_url, 0, 0});
+    llm_client *client = llm_open(provider, r.loop, &lc);
+    const llm_model *model = llm_model_find(cfg->model);
     agent_config ac = {
         .loop = r.loop,
         .client = client,
         .params = config_params(cfg),
+        .context_window = model ? model->context : 0,
         .cwd = ".",
         .policy = opts->yes ? AG_AUTO_ALLOW : AG_AUTO_DENY,
     };
     r.agent = agent_new(&ac, on_event, &r);
+    if (saved.n || saved.summary) {
+        agent_restore(r.agent, saved.messages + saved.context_from, saved.n - saved.context_from,
+                      saved.summary);
+        size_t n;
+        agent_history(r.agent, &n);
+        session_mark_saved(r.session, n);
+    }
+    session_model(r.session, cfg->model);
+    session_data_free(&saved);
     loop_on_signal(r.loop, SIGINT, on_interrupt, &r);
     loop_on_signal(r.loop, SIGTERM, on_interrupt, &r);
     agent_send(r.agent, buf_str(&text));
     loop_run(r.loop);
 
     agent_free(r.agent);
-    ds_client_free(client);
+    session_close(r.session);
+    llm_close(client);
     loop_free(r.loop);
+    buf_free(&err);
     buf_free(&text);
     return r.exit_code;
 }

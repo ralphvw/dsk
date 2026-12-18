@@ -47,8 +47,18 @@ typedef struct {
 typedef struct tool_job tool_job;
 typedef void (*tool_done_fn)(tool_job *job, void *ud);
 
-/* JSON array of tool definitions for the chat API, built once. */
-const char *tools_json(void);
+/* A tool as a model sees it. */
+typedef struct {
+    const char *name;
+    const char *description;
+    const char *schema; /* JSON Schema of the arguments */
+} tool_spec;
+
+const tool_spec *tool_specs(size_t *n);
+
+/* The header a call is shown under ("Edit", "src/main.c"), from its arguments alone:
+   for showing a past conversation, without touching the files. */
+void tool_describe(str name, str args, char verb[16], buf *subject);
 
 /*
  * Parse one call and plan it. Never NULL: an unknown tool, bad arguments or

@@ -1,11 +1,13 @@
 #include "app/app.h"
 
 #include "agent/agent.h"
-#include "api/pricing.h"
+#include "app/commands.h"
+#include "app/picker.h"
 #include "app/pulse.h"
 #include "app/transcript.h"
 #include "core/utf8.h"
 #include "loop/loop.h"
+#include "session/session.h"
 #include "term/input.h"
 #include "term/term.h"
 #include "ui/editor.h"
@@ -16,6 +18,7 @@
 #include <errno.h>
 #include <math.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,6 +32,10 @@
 #define SPLASH_IN_MS     1100
 #define SPLASH_OUT_MS    520
 #define MARGIN           UI_MARGIN
+#define LIST_ROWS        8   /* the most a list above the input shows at once */
+#define SHOW_MAX         400 /* messages of a resumed conversation put back on screen */
+
+typedef enum { MENU_NONE, MENU_RESUME, MENU_MODEL } menu_kind;
 
 typedef struct {
     loop *loop;
@@ -48,14 +55,23 @@ typedef struct {
     loop_timer_id frame_timer;
     loop_timer_id esc_timer;
 
-    ds_client *api;
+    char model[64];
+    const llm_provider *provider;
+    llm_client *client;
     agent *agent;
-    size_t live; /* the assistant entry being streamed, or SIZE_MAX */
+    session *session;
+    bool save_warned;
+
+    size_t live; /* the entry being streamed (a reply or a compaction), or SIZE_MAX */
     size_t tool; /* the tool entry being worked on, or SIZE_MAX */
-    ds_usage last_usage;
     bool have_usage;
-    double spent;  /* USD this session */
+    double spent;  /* USD since dsk started */
     bool declined; /* the user said no: invite them to say what instead */
+
+    picker slash; /* commands matching what's typed after a / */
+    char slash_for[64];
+    picker menu;
+    menu_kind menu_kind;
 
     uint64_t splash_out;    /* when the splash began leaving; 0 while it stays */
     int splash_x, splash_y; /* the whale's middle, where its pings start */
@@ -67,6 +83,7 @@ typedef struct {
 
 static void request_frame(app *a, bool fast);
 static void on_esc_timeout(loop *l, void *ud);
+static void on_agent(const ag_event *ev, void *ud);
 
 /* ---- state helpers ------------------------------------------------------ */
 
@@ -118,12 +135,158 @@ static void leave_splash(app *a) {
     if (!a->splash_out) a->splash_out = loop_now();
 }
 
+static void note(app *a, entry_kind kind, str text) {
+    transcript_add(&a->tr, kind, text, loop_now());
+}
+
+static void notef(app *a, entry_kind kind, const char *fmt, ...) DSK_PRINTF(3, 4);
+static void notef(app *a, entry_kind kind, const char *fmt, ...) {
+    char text[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(text, sizeof(text), fmt, ap);
+    va_end(ap);
+    note(a, kind, str_from(text));
+}
+
+static size_t history_len(const app *a) {
+    size_t n = 0;
+    if (a->agent) agent_history(a->agent, &n);
+    return n;
+}
+
+/* ---- sessions ------------------------------------------------------------- */
+
+/* Write what's new in the conversation to its session file. */
+static void save(app *a) {
+    if (!a->agent || !a->session) return;
+    size_t n;
+    const llm_message *h = agent_history(a->agent, &n);
+    session_follow(a->session, h, n);
+    if (session_error(a->session) && !a->save_warned) {
+        a->save_warned = true;
+        notef(a, ENTRY_ERROR, "This conversation isn't being saved: %s.",
+              session_error(a->session));
+    }
+}
+
+static tool_state restored_state(const llm_message *result) {
+    static const char *const REFUSED[] = {"declined", "skipped", "cancelled",
+                                          "not allowed without --yes"};
+    if (!result) return TOOL_DECLINED;
+    if (!result->is_error) return TOOL_DONE;
+    for (size_t i = 0; i < ARRAY_LEN(REFUSED); i++)
+        if (result->summary && !strcmp(result->summary, REFUSED[i])) return TOOL_DECLINED;
+    return TOOL_FAILED;
+}
+
+/* The answer to call `id` among the tool messages after messages[i]. */
+static const llm_message *result_for(const session_data *d, size_t i, const char *id) {
+    for (size_t j = i + 1; j < d->n && d->messages[j].role == LLM_TOOL; j++)
+        if (id && d->messages[j].tool_call_id && !strcmp(d->messages[j].tool_call_id, id))
+            return &d->messages[j];
+    return NULL;
+}
+
+static void show_tool_call(app *a, const session_data *d, size_t i, const llm_tool_call *tc) {
+    entry *t = transcript_add(&a->tr, ENTRY_TOOL, S(""), 0);
+    tool_describe(str_from(tc->name ? tc->name : ""), str_from(tc->arguments ? tc->arguments : ""),
+                  t->verb, &t->subject);
+    const llm_message *r = result_for(d, i, tc->id);
+    t->tstate = restored_state(r);
+    if (r && r->summary)
+        buf_puts(&t->text, r->summary);
+    else if (t->tstate == TOOL_FAILED)
+        buf_puts(&t->text, "failed");
+}
+
+/* Put a saved conversation back on screen, as it looked (less the thinking and previews). */
+static void show_session(app *a, const session_data *d) {
+    transcript_clear(&a->tr);
+    size_t from = d->n > SHOW_MAX ? d->n - SHOW_MAX : 0;
+    if (from) {
+        char text[96];
+        snprintf(text, sizeof(text), "%zu earlier messages aren't shown.", from);
+        transcript_add(&a->tr, ENTRY_NOTE, str_from(text), 0);
+    }
+    for (size_t i = from; i <= d->n; i++) {
+        if (i == d->context_from && d->summary && i > 0)
+            transcript_add(&a->tr, ENTRY_COMPACT,
+                           S("Earlier messages were summarized to save context."), 0);
+        if (i == d->n) break;
+        const llm_message *m = &d->messages[i];
+        if (m->role == LLM_USER && !agent_internal_message(m)) {
+            transcript_add(&a->tr, ENTRY_USER, str_from(m->content ? m->content : ""), 0);
+        } else if (m->role == LLM_ASSISTANT) {
+            if (m->content && *m->content)
+                transcript_add(&a->tr, ENTRY_ASSISTANT, str_from(m->content), 0);
+            for (size_t k = 0; k < m->ntool_calls; k++)
+                show_tool_call(a, d, i, &m->tool_calls[k]);
+        }
+    }
+}
+
+/* Make `s` the conversation in use, its messages (if any) the agent's history. */
+static void adopt_session(app *a, session *s, const session_data *d) {
+    session_close(a->session);
+    a->session = s;
+    a->save_warned = false;
+    a->declined = false;
+    a->live = a->tool = SIZE_MAX;
+    if (!d || (!d->n && !d->summary)) return;
+    show_session(a, d);
+    leave_splash(a);
+    if (!a->agent) return;
+    agent_restore(a->agent, d->messages + d->context_from, d->n - d->context_from, d->summary);
+    session_mark_saved(a->session, history_len(a));
+    a->have_usage = true; /* show how big it is */
+}
+
+/* ---- models ------------------------------------------------------------------ */
+
+/* Talk to `model` from now on, opening a client for its provider if need be. */
+static bool use_model(app *a, const char *model, buf *why) {
+    const llm_provider *p = llm_provider_for(model);
+    const llm_model *info = llm_model_find(model);
+    long window = info ? info->context : 0;
+    if (a->client && a->provider == p) {
+        agent_use(a->agent, NULL, model, window);
+    } else {
+        llm_config lc = config_provider(p);
+        if (!lc.api_key) {
+            buf_printf(why, "Set %s to talk to %s.", p->key_env, p->label);
+            return false;
+        }
+        llm_client *client = llm_open(p, a->loop, &lc);
+        if (a->agent) {
+            agent_use(a->agent, client, model, window);
+        } else {
+            llm_params params = config_params(a->cfg);
+            params.model = model;
+            agent_config ac = {
+                .loop = a->loop,
+                .client = client,
+                .params = params,
+                .context_window = window,
+                .cwd = ".",
+                .policy = AG_ASK_USER,
+            };
+            a->agent = agent_new(&ac, on_agent, a);
+        }
+        llm_close(a->client);
+        a->client = client;
+        a->provider = p;
+    }
+    snprintf(a->model, sizeof(a->model), "%s", model);
+    if (a->session) session_model(a->session, model);
+    return true;
+}
+
 /* ---- agent events ---------------------------------------------------------- */
 
-static void add_usage(app *a, const ds_usage *u) {
-    a->last_usage = *u;
+static void add_cost(app *a, const llm_usage *u) {
     a->have_usage = true;
-    double cost = ds_cost(a->cfg->model, u, time(NULL));
+    double cost = llm_cost(a->model, u, time(NULL));
     if (cost > 0) a->spent += cost;
 }
 
@@ -144,6 +307,15 @@ static void open_prompt(app *a, const tool_plan *p) {
         snprintf(q->options[q->count++], sizeof(q->options[0]), "Yes, and don't ask again for %s",
                  p->allow_label.data);
     snprintf(q->options[q->count++], sizeof(q->options[0]), "No, and tell dsk what to do instead");
+}
+
+static void fmt_tokens(long n, char *out, size_t size) {
+    if (n < 1000)
+        snprintf(out, size, "%ld", n);
+    else if (n < 100000)
+        snprintf(out, size, "%.1fk", (double)n / 1000.0);
+    else
+        snprintf(out, size, "%ldk", n / 1000);
 }
 
 static void on_agent(const ag_event *ev, void *ud) {
@@ -174,7 +346,8 @@ static void on_agent(const ag_event *ev, void *ud) {
                      ceil((double)ev->delay_ms / 1000.0), ev->attempt, ev->max_attempts);
         break;
     case AG_STEP_DONE:
-        if (ev->usage) add_usage(a, ev->usage);
+        if (ev->usage) add_cost(a, ev->usage);
+        save(a);
         if (!e) break;
         e->live = false;
         if (!e->think_end) e->think_end = now;
@@ -217,15 +390,45 @@ static void on_agent(const ag_event *ev, void *ud) {
     case AG_TOOL_DONE: {
         entry *t = tool_entry(a);
         a->tr.ask.active = false;
-        if (!t) break;
-        const tool_result *r = tool_result_of(ev->job);
-        t->tool_end = now;
-        bool refused = t->tstate != TOOL_RUNNING && r->is_error; /* never ran */
-        t->tstate = refused ? TOOL_DECLINED : r->is_error ? TOOL_FAILED : TOOL_DONE;
-        if (t->tstate == TOOL_FAILED && !r->summary.len) buf_puts(&t->text, "failed");
-        buf_append_str(&t->text, buf_str(&r->summary));
-        entry_set_detail(t, refused ? TOOL_SHOW_NONE : r->show, buf_str(&r->detail), r->lang);
-        a->tool = SIZE_MAX;
+        if (t) {
+            const tool_result *r = tool_result_of(ev->job);
+            t->tool_end = now;
+            bool refused = t->tstate != TOOL_RUNNING && r->is_error; /* never ran */
+            t->tstate = refused ? TOOL_DECLINED : r->is_error ? TOOL_FAILED : TOOL_DONE;
+            if (t->tstate == TOOL_FAILED && !r->summary.len) buf_puts(&t->text, "failed");
+            buf_append_str(&t->text, buf_str(&r->summary));
+            entry_set_detail(t, refused ? TOOL_SHOW_NONE : r->show, buf_str(&r->detail), r->lang);
+            a->tool = SIZE_MAX;
+        }
+        save(a);
+        break;
+    }
+    case AG_COMPACT:
+        /* a reply that overflowed before saying anything gives way to the summary */
+        if (e && e->live && !e->text.len && !e->reasoning.len && a->live == a->tr.n - 1)
+            transcript_drop_last(&a->tr);
+        e = transcript_add(&a->tr, ENTRY_COMPACT, S(""), now);
+        e->live = true;
+        e->think_start = now;
+        if (ev->automatic) snprintf(e->status, sizeof(e->status), "to make room");
+        a->live = a->tr.n - 1;
+        leave_splash(a);
+        break;
+    case AG_COMPACTED: {
+        if (ev->usage) add_cost(a, ev->usage);
+        if (a->session) session_compacted(a->session, agent_summary(a->agent), history_len(a));
+        if (!e) break;
+        char before[16], after[16];
+        fmt_tokens(ev->tokens_before, before, sizeof(before));
+        fmt_tokens(agent_context(a->agent), after, sizeof(after));
+        buf_clear(&e->text);
+        if (ev->tokens_before > agent_context(a->agent))
+            buf_printf(&e->text, "Compacted the conversation · %s → %s tokens", before, after);
+        else
+            buf_puts(&e->text, "Compacted the conversation");
+        e->live = false;
+        e->status[0] = '\0';
+        a->live = SIZE_MAX;
         break;
     }
     case AG_ERROR:
@@ -237,10 +440,15 @@ static void on_agent(const ag_event *ev, void *ud) {
             if (e) e->live = false;
             transcript_add(&a->tr, ENTRY_ERROR, ev->text, now);
         }
+        if (ev->error == LLM_ERR_CONTEXT)
+            note(a, ENTRY_NOTE, S("The conversation is too long for the model. /compact or /new."));
         a->live = SIZE_MAX;
         break;
     case AG_DONE:
-        if (e && e->live) { /* stopped mid-reply */
+        if (e && e->live && e->kind == ENTRY_COMPACT) { /* stopped while summarizing */
+            e->live = false;
+            buf_puts(&e->text, "Stopped compacting; the conversation is as it was.");
+        } else if (e && e->live) { /* stopped mid-reply */
             e->live = false;
             e->interrupted = true;
             e->status[0] = '\0';
@@ -250,15 +458,191 @@ static void on_agent(const ag_event *ev, void *ud) {
         a->tr.ask.active = false;
         a->declined = ev->reason == AG_END_DECLINED;
         if (ev->reason == AG_END_LIMIT)
-            transcript_add(&a->tr, ENTRY_NOTE,
-                           S("Stopped after a long run of tool calls. Say \"go on\" to continue."),
-                           now);
+            note(a, ENTRY_NOTE,
+                 S("Stopped after a long run of tool calls. Say \"go on\" to continue."));
+        save(a);
         break;
     }
     request_frame(a, true);
 }
 
-/* ---- drawing -------------------------------------------------------------- */
+/* ---- commands ------------------------------------------------------------------ */
+
+static void show_help(app *a) {
+    buf md = {0};
+    buf_puts(&md, "**Commands**\n\n");
+    size_t n;
+    const command *cmds = commands(&n);
+    for (size_t i = 0; i < n; i++) {
+        buf_printf(&md, "- `/%s%s%s` %s", cmds[i].name, cmds[i].args ? " " : "",
+                   cmds[i].args ? cmds[i].args : "", cmds[i].about);
+        if (cmds[i].alias) buf_printf(&md, " (or `/%s`)", cmds[i].alias);
+        buf_putc(&md, '\n');
+    }
+    buf_puts(&md, "\n**Keys**\n\n"
+                  "- `⏎` send, `⌥⏎` new line\n"
+                  "- `esc` stop dsk, `⌃C` clear the input or quit\n"
+                  "- `PgUp` `PgDn` scroll\n"
+                  "\n"
+                  "Conversations are saved as you go: `dsk -c` carries on the last one here.\n");
+    note(a, ENTRY_INFO, buf_str(&md));
+    buf_free(&md);
+}
+
+static void new_conversation(app *a) {
+    uint64_t now = loop_now();
+    if (a->agent) agent_reset(a->agent);
+    adopt_session(a, session_new(".", a->model), NULL);
+    transcript_clear(&a->tr);
+    a->have_usage = false;
+    /* a fresh start: the whale comes back */
+    a->t0 = now;
+    a->splash_out = 0;
+}
+
+static void resume_session(app *a, const char *id) {
+    session_data d;
+    buf err = {0};
+    session *s = session_open(".", id, &d, &err);
+    if (!s) {
+        notef(a, ENTRY_ERROR, "Couldn't resume: %s.", err.data);
+    } else {
+        if (a->agent) agent_reset(a->agent);
+        adopt_session(a, s, &d);
+    }
+    session_data_free(&d);
+    buf_free(&err);
+}
+
+static void open_menu(app *a, menu_kind kind) {
+    picker_clear(&a->menu);
+    a->menu_kind = kind;
+    if (kind == MENU_RESUME) {
+        session_info *list;
+        size_t n = session_list(".", &list);
+        time_t now = time(NULL);
+        for (size_t i = 0; i < n; i++) {
+            if (a->session && !strcmp(list[i].id, session_id(a->session))) continue;
+            pick_item *it = picker_add(&a->menu);
+            snprintf(it->label, sizeof(it->label), "%s", list[i].title);
+            session_age(list[i].updated, now, it->right, sizeof(it->right));
+            snprintf(it->key, sizeof(it->key), "%s", list[i].id);
+        }
+        free(list);
+        snprintf(a->menu.title, sizeof(a->menu.title), "Resume a conversation");
+        if (!a->menu.n)
+            note(a, ENTRY_NOTE, S("There are no earlier conversations in this folder."));
+    } else {
+        size_t n;
+        const llm_model *models = llm_models(&n);
+        for (size_t i = 0; i < n; i++) {
+            pick_item *it = picker_add(&a->menu);
+            snprintf(it->label, sizeof(it->label), "%s", models[i].id);
+            snprintf(it->about, sizeof(it->about), "%s", models[i].about);
+            snprintf(it->key, sizeof(it->key), "%s", models[i].id);
+            if (!strcmp(models[i].id, a->model)) {
+                snprintf(it->right, sizeof(it->right), "in use");
+                a->menu.choice = (int)i;
+            }
+        }
+        snprintf(a->menu.title, sizeof(a->menu.title), "Switch models");
+    }
+    if (!a->menu.n) a->menu_kind = MENU_NONE;
+}
+
+static void close_menu(app *a) {
+    a->menu_kind = MENU_NONE;
+    picker_clear(&a->menu);
+}
+
+static void switch_model(app *a, const char *model) {
+    if (!strcmp(model, a->model)) {
+        notef(a, ENTRY_NOTE, "Already using %s.", model);
+        return;
+    }
+    buf why = {0};
+    if (!use_model(a, model, &why)) {
+        note(a, ENTRY_ERROR, buf_str(&why));
+    } else if (!llm_model_find(model)) {
+        notef(a, ENTRY_NOTE, "Using %s. It isn't a model dsk knows, so it may not work.", model);
+    } else {
+        notef(a, ENTRY_NOTE, "Using %s from now on.", model);
+    }
+    buf_free(&why);
+}
+
+static void choose_menu(app *a) {
+    const pick_item *it = picker_selected(&a->menu);
+    menu_kind kind = a->menu_kind;
+    char key[64];
+    snprintf(key, sizeof(key), "%s", it ? it->key : "");
+    close_menu(a);
+    if (!key[0]) return;
+    if (kind == MENU_RESUME) resume_session(a, key);
+    if (kind == MENU_MODEL) switch_model(a, key);
+}
+
+static void run_command(app *a, const command *cmd, str name, str args) {
+    if (!cmd) {
+        notef(a, ENTRY_NOTE, "There's no /%.*s. Type / to see the commands.", (int)name.n, name.p);
+        return;
+    }
+    bool needs_quiet = cmd->id != CMD_HELP && cmd->id != CMD_QUIT;
+    if (needs_quiet && busy(a)) {
+        note(a, ENTRY_NOTE, S("dsk is still working. Press esc to stop it first."));
+        return;
+    }
+    char arg[256];
+    snprintf(arg, sizeof(arg), "%.*s", (int)MIN(args.n, sizeof(arg) - 1), args.p);
+    switch (cmd->id) {
+    case CMD_HELP: show_help(a); break;
+    case CMD_NEW: new_conversation(a); break;
+    case CMD_RESUME:
+        if (arg[0])
+            resume_session(a, arg);
+        else
+            open_menu(a, MENU_RESUME);
+        break;
+    case CMD_COMPACT:
+        if (!a->agent) {
+            note(a, ENTRY_NOTE, S("There's no API key, so there's nothing to compact."));
+        } else if (history_len(a) <= 1) {
+            note(a, ENTRY_NOTE, S("There's nothing to compact yet."));
+        } else {
+            agent_compact(a->agent, args);
+        }
+        break;
+    case CMD_MODEL:
+        if (arg[0])
+            switch_model(a, arg);
+        else
+            open_menu(a, MENU_MODEL);
+        break;
+    case CMD_QUIT: loop_stop(a->loop); break;
+    }
+}
+
+/* The slash commands matching what's in the input, when it's a / and a word being typed. */
+static bool slash_active(app *a) {
+    str text = editor_text(&a->ed);
+    if (text.n < 1 || text.p[0] != '/' || text.n > 32) return false;
+    for (size_t i = 1; i < text.n; i++)
+        if (text.p[i] == ' ' || text.p[i] == '\n' || text.p[i] == '/') return false;
+    if (text.n != strlen(a->slash_for) || memcmp(text.p, a->slash_for, text.n) != 0) {
+        snprintf(a->slash_for, sizeof(a->slash_for), "%.*s", (int)text.n, text.p);
+        picker_clear(&a->slash);
+        const command *found[16];
+        size_t n = commands_matching(str_sub(text, 1, text.n), found, ARRAY_LEN(found));
+        for (size_t i = 0; i < n; i++) {
+            pick_item *it = picker_add(&a->slash);
+            snprintf(it->label, sizeof(it->label), "/%s", found[i]->name);
+            snprintf(it->hint, sizeof(it->hint), "%s", found[i]->args ? found[i]->args : "");
+            snprintf(it->about, sizeof(it->about), "%s", found[i]->about);
+            snprintf(it->key, sizeof(it->key), "%s", found[i]->name);
+        }
+    }
+    return a->slash.n > 0;
+}
 
 static void draw_centered(screen *s, int y, str text, style st) {
     int w = utf8_width(text);
@@ -317,7 +701,7 @@ static void draw_frame_line(app *a, int y, uint64_t now) {
 
 static void draw_input(app *a, int y) {
     screen *s = &a->scr;
-    bool asking = a->tr.ask.active;
+    bool asking = a->tr.ask.active || a->menu_kind != MENU_NONE;
     style mark = {asking ? THEME_TERTIARY : THEME_ACCENT, COLOR_DEFAULT, ATTR_BOLD};
     screen_put(s, MARGIN, y, S("›"), 1, mark);
     int x0 = MARGIN + 2, field = s->cols - x0 - MARGIN;
@@ -363,33 +747,30 @@ static void draw_input(app *a, int y) {
     screen_set_cursor(s, x0 + cur_col - a->input_scroll, y, !asking);
 }
 
-static void fmt_tokens(long n, char *out, size_t size) {
-    if (n < 1000)
-        snprintf(out, size, "%ld", n);
-    else if (n < 100000)
-        snprintf(out, size, "%.1fk", (double)n / 1000.0);
-    else
-        snprintf(out, size, "%ldk", n / 1000);
-}
-
 static void draw_status(app *a, int y) {
     screen *s = &a->scr;
     style dim = STYLE_FG(THEME_TERTIARY);
-    int x = screen_text(s, MARGIN, y, str_from(a->cfg->model), dim, s->cols);
-    if (a->cfg->thinking == DS_THINK_OFF) screen_text(s, x, y, S(" · no thinking"), dim, s->cols);
-    if (!a->api) screen_text(s, x, y, S(" · no api key"), STYLE_FG(THEME_ERROR), s->cols);
+    int x = screen_text(s, MARGIN, y, str_from(a->model), dim, s->cols);
+    if (a->cfg->thinking == LLM_THINK_OFF)
+        x = screen_text(s, x, y, S(" · no thinking"), dim, s->cols);
+    if (!a->agent) screen_text(s, x, y, S(" · no api key"), STYLE_FG(THEME_ERROR), s->cols);
 
     char right[96];
     if (a->tr.ask.active) {
         snprintf(right, sizeof(right), "↑↓ choose   ⏎ confirm   esc no");
+    } else if (a->menu_kind != MENU_NONE) {
+        snprintf(right, sizeof(right), "↑↓ choose   ⏎ %s   esc cancel",
+                 a->menu_kind == MENU_MODEL ? "use" : "open");
+    } else if (slash_active(a)) {
+        snprintf(right, sizeof(right), "⇥ complete   ⏎ run");
     } else if (busy(a)) {
         snprintf(right, sizeof(right), "esc to stop");
-    } else if (a->have_usage) {
+    } else if (a->have_usage && history_len(a) > 1) {
         char tok[16];
-        fmt_tokens(a->last_usage.prompt + a->last_usage.completion, tok, sizeof(tok));
+        fmt_tokens(agent_context(a->agent), tok, sizeof(tok));
         snprintf(right, sizeof(right), "%s tokens · $%.*f", tok, a->spent < 0.01 ? 4 : 2, a->spent);
     } else {
-        snprintf(right, sizeof(right), "⏎ send   ⌃C quit");
+        snprintf(right, sizeof(right), "/ commands   ⏎ send");
     }
     str r = str_from(right);
     screen_text(s, s->cols - MARGIN - utf8_width(r), y, r, dim, s->cols);
@@ -408,87 +789,6 @@ static void draw_keys(app *a) {
         style st = STYLE_FG(i + 1 == shown ? THEME_ACCENT_HI : THEME_SECONDARY);
         screen_text(s, MARGIN, 4 + (int)i, str_from(line), st, s->cols);
     }
-}
-
-static void render(app *a) {
-    uint64_t now = loop_now();
-    screen *s = &a->scr;
-    screen_clear(s);
-    if (a->opts.debug_keys) {
-        draw_keys(a);
-    } else if (s->cols < 32 || s->rows < 10) {
-        draw_centered(s, s->rows / 2, S("make me a little bigger"), STYLE_FG(THEME_TERTIARY));
-    } else {
-        /* frame lines above and below the input, the status line under it all */
-        int status_y = s->rows - 1, under_y = s->rows - 2, input_y = s->rows - 3;
-        int over_y = s->rows - 4, content = over_y - 1;
-        if (!splash_gone(a, now)) draw_splash(a, content, now);
-        /* the pings travel only through the open water above the conversation */
-        int open = a->tr.n ? transcript_draw(&a->tr, s, content, now) - 1 : content;
-        if (a->cfg->motion) {
-            pulse_update(&a->pulse, now, busy(a), input_y);
-            /* pings come from the whale while it's there, then from where you type */
-            double k = splash_alpha(a, now);
-            double ox = lerp(s->cols / 2.0, a->splash_x, k), oy = lerp(input_y, a->splash_y, k);
-            pulse_draw_rings(&a->pulse, s, 0, open, ox, oy, now);
-        }
-        draw_frame_line(a, over_y, now);
-        draw_input(a, input_y);
-        draw_frame_line(a, under_y, now);
-        draw_status(a, status_y);
-    }
-    buf_clear(&a->out);
-    screen_flush(s, &a->out);
-    term_write(a->out.data, a->out.len);
-}
-
-/* ---- frame scheduling ----------------------------------------------------- */
-
-static void on_frame(loop *l, void *ud);
-
-/* Coalesce redraw requests; a sooner request pulls a later one forward. */
-static void schedule_after(app *a, uint64_t interval) {
-    uint64_t now = loop_now();
-    uint64_t due = a->last_frame + interval;
-    if (due < now) due = now;
-    if (a->frame_timer) {
-        if (a->frame_due <= due) return;
-        loop_cancel(a->loop, a->frame_timer);
-    }
-    a->frame_due = due;
-    a->frame_timer = loop_timer(a->loop, due - now, 0, on_frame, a);
-}
-
-static void on_frame(loop *l, void *ud) {
-    UNUSED(l);
-    app *a = ud;
-    a->frame_timer = 0;
-    a->last_frame = loop_now();
-    render(a);
-    uint64_t next = frame_interval(a, a->last_frame);
-    if (next) schedule_after(a, next);
-}
-
-static void request_frame(app *a, bool fast) {
-    schedule_after(a, fast ? FRAME_FAST_MS : FRAME_CALM_MS);
-}
-
-/* ---- input ---------------------------------------------------------------- */
-
-static void submit(app *a) {
-    str text = editor_text(&a->ed);
-    if (!text.n || busy(a)) return;
-    leave_splash(a);
-    uint64_t now = loop_now();
-    transcript_add(&a->tr, ENTRY_USER, text, now);
-    a->declined = false;
-    if (!a->agent)
-        transcript_add(&a->tr, ENTRY_NOTE, S("Set DEEPSEEK_API_KEY to start talking to DeepSeek."),
-                       now);
-    else
-        agent_send(a->agent, text);
-    editor_clear(&a->ed);
-    a->input_scroll = 0;
 }
 
 static void answer(app *a, int choice) {
@@ -534,6 +834,179 @@ static void handle_debug_key(app *a, const input_event *ev) {
     input_describe(ev, slot, sizeof(a->keylog[0]));
 }
 
+static void render(app *a) {
+    uint64_t now = loop_now();
+    screen *s = &a->scr;
+    screen_clear(s);
+    if (a->opts.debug_keys) {
+        draw_keys(a);
+    } else if (s->cols < 32 || s->rows < 10) {
+        draw_centered(s, s->rows / 2, S("make me a little bigger"), STYLE_FG(THEME_TERTIARY));
+    } else {
+        /* frame lines above and below the input, the status line under it all */
+        int status_y = s->rows - 1, under_y = s->rows - 2, input_y = s->rows - 3;
+        int over_y = s->rows - 4;
+        /* a list to choose from sits on the frame line, the conversation above it */
+        picker *list = a->menu_kind != MENU_NONE ? &a->menu : slash_active(a) ? &a->slash : NULL;
+        int list_h = list ? MIN(picker_height(list), over_y - 4) : 0;
+        int content = over_y - 1 - list_h;
+        if (a->tr.n && !a->splash_out) leave_splash(a); /* words on screen: the whale goes */
+        if (!splash_gone(a, now)) draw_splash(a, content, now);
+        /* the pings travel only through the open water above the conversation */
+        int open = a->tr.n ? transcript_draw(&a->tr, s, content, now) - 1 : content;
+        if (a->cfg->motion) {
+            pulse_update(&a->pulse, now, busy(a), input_y);
+            /* pings come from the whale while it's there, then from where you type */
+            double k = splash_alpha(a, now);
+            double ox = lerp(s->cols / 2.0, a->splash_x, k), oy = lerp(input_y, a->splash_y, k);
+            pulse_draw_rings(&a->pulse, s, 0, open, ox, oy, now);
+        }
+        if (list_h) {
+            int y0 = over_y - list_h;
+            for (int y = y0 - 1; y < over_y; y++) /* clear its space, and a line above */
+                for (int x = 0; x < s->cols; x++)
+                    screen_put(s, x, y, S(" "), 1, STYLE_DEFAULT);
+            int keep = list->max_rows;
+            list->max_rows = list_h - (list->title[0] ? 1 : 0);
+            picker_draw(list, s, y0, MARGIN, s->cols - MARGIN);
+            list->max_rows = keep;
+        }
+        draw_frame_line(a, over_y, now);
+        draw_input(a, input_y);
+        draw_frame_line(a, under_y, now);
+        draw_status(a, status_y);
+    }
+    buf_clear(&a->out);
+    screen_flush(s, &a->out);
+    term_write(a->out.data, a->out.len);
+}
+
+/* ---- frame scheduling ----------------------------------------------------- */
+
+static void on_frame(loop *l, void *ud);
+
+/* Coalesce redraw requests; a sooner request pulls a later one forward. */
+static void schedule_after(app *a, uint64_t interval) {
+    uint64_t now = loop_now();
+    uint64_t due = a->last_frame + interval;
+    if (due < now) due = now;
+    if (a->frame_timer) {
+        if (a->frame_due <= due) return;
+        loop_cancel(a->loop, a->frame_timer);
+    }
+    a->frame_due = due;
+    a->frame_timer = loop_timer(a->loop, due - now, 0, on_frame, a);
+}
+
+static void on_frame(loop *l, void *ud) {
+    UNUSED(l);
+    app *a = ud;
+    a->frame_timer = 0;
+    a->last_frame = loop_now();
+    render(a);
+    uint64_t next = frame_interval(a, a->last_frame);
+    if (next) schedule_after(a, next);
+}
+
+static void request_frame(app *a, bool fast) {
+    schedule_after(a, fast ? FRAME_FAST_MS : FRAME_CALM_MS);
+}
+
+/* ---- input ---------------------------------------------------------------- */
+
+static void clear_input(app *a) {
+    editor_clear(&a->ed);
+    a->input_scroll = 0;
+}
+
+static void submit(app *a) {
+    str text = editor_text(&a->ed);
+    if (!text.n) return;
+    const command *cmd;
+    str name, args;
+    if (command_parse(text, &cmd, &name, &args)) {
+        buf line = {0}; /* the editor's text goes away with the clear */
+        buf_append_str(&line, text);
+        clear_input(a);
+        command_parse(buf_str(&line), &cmd, &name, &args);
+        run_command(a, cmd, name, args);
+        buf_free(&line);
+        return;
+    }
+    if (busy(a)) return;
+    leave_splash(a);
+    uint64_t now = loop_now();
+    transcript_add(&a->tr, ENTRY_USER, text, now);
+    a->declined = false;
+    if (!a->agent)
+        notef(a, ENTRY_NOTE, "Set %s to start talking to %s.", a->provider->key_env,
+              a->provider->label);
+    else
+        agent_send(a->agent, text);
+    clear_input(a);
+}
+
+/* Keys while a slash command is being typed. */
+static bool handle_slash_key(app *a, const input_event *ev) {
+    if (ev->kind != INPUT_KEY || !slash_active(a)) return false;
+    switch (ev->key) {
+    case KEY_UP: picker_move(&a->slash, -1); return true;
+    case KEY_DOWN: picker_move(&a->slash, 1); return true;
+    case KEY_ESCAPE: clear_input(a); return true;
+    case KEY_TAB: {
+        const pick_item *it = picker_selected(&a->slash);
+        const command *cmd;
+        str name, args;
+        char line[80];
+        snprintf(line, sizeof(line), "/%s", it->key);
+        command_parse(str_from(line), &cmd, &name, &args);
+        clear_input(a);
+        editor_insert(&a->ed, str_from(line));
+        if (cmd && cmd->args) editor_insert(&a->ed, S(" "));
+        return true;
+    }
+    case KEY_ENTER: {
+        if (ev->mods & (MOD_SHIFT | MOD_ALT)) return false;
+        const command *cmd;
+        str name, args;
+        command_parse(editor_text(&a->ed), &cmd, &name, &args);
+        if (!cmd) { /* not a whole name yet: take the one picked in the list */
+            char line[80];
+            snprintf(line, sizeof(line), "/%s", picker_selected(&a->slash)->key);
+            clear_input(a);
+            editor_insert(&a->ed, str_from(line));
+        }
+        submit(a);
+        return true;
+    }
+    default: return false;
+    }
+}
+
+/* Keys while a menu is open. */
+static bool handle_menu_key(app *a, const input_event *ev) {
+    if (a->menu_kind == MENU_NONE) return false;
+    if (ev->kind != INPUT_KEY) return true;
+    switch (ev->key) {
+    case KEY_UP: picker_move(&a->menu, -1); break;
+    case KEY_DOWN:
+    case KEY_TAB: picker_move(&a->menu, 1); break;
+    case KEY_PAGE_UP: picker_move(&a->menu, -LIST_ROWS); break;
+    case KEY_PAGE_DOWN: picker_move(&a->menu, LIST_ROWS); break;
+    case KEY_ENTER: choose_menu(a); break;
+    case KEY_ESCAPE: close_menu(a); break;
+    case KEY_CHAR:
+        if (ev->mods == MOD_CTRL && (ev->cp == 'c' || ev->cp == 'g')) close_menu(a);
+        if (!ev->mods && ev->cp >= '1' && ev->cp <= '9' && ev->cp - '1' < (uint32_t)a->menu.n) {
+            a->menu.choice = (int)(ev->cp - '1');
+            choose_menu(a);
+        }
+        break;
+    default: break;
+    }
+    return true;
+}
+
 static void handle_event(app *a, const input_event *ev) {
     if (ev->kind == INPUT_FOCUS_IN || ev->kind == INPUT_FOCUS_OUT) {
         a->focused = ev->kind == INPUT_FOCUS_IN; /* in the background, the pulse rests */
@@ -544,11 +1017,12 @@ static void handle_event(app *a, const input_event *ev) {
         return;
     }
     if (handle_prompt_key(a, ev)) return;
+    if (handle_menu_key(a, ev)) return;
     if (ev->kind == INPUT_KEY && ev->key == KEY_CHAR && ev->mods == MOD_CTRL) {
         switch (ev->cp) {
         case 'c':
             if (!editor_empty(&a->ed))
-                editor_clear(&a->ed);
+                clear_input(a);
             else if (busy(a))
                 agent_cancel(a->agent);
             else
@@ -569,6 +1043,7 @@ static void handle_event(app *a, const input_event *ev) {
         default: break;
         }
     }
+    if (handle_slash_key(a, ev)) return;
     if (ev->kind == INPUT_KEY) {
         switch (ev->key) {
         case KEY_ESCAPE:
@@ -640,6 +1115,22 @@ static void on_quit_signal(loop *l, int signo, void *ud) {
     loop_stop(l);
 }
 
+/* The conversation to start with: a new one, or the one the flags asked for. */
+static void start_session(app *a) {
+    session_data d;
+    buf err = {0};
+    session *s = resume_open(".", a->model, &a->opts.resume, &d, &err);
+    if (!s) {
+        notef(a, ENTRY_ERROR, "Couldn't resume: %s.", err.data);
+        s = session_new(".", a->model);
+    }
+    adopt_session(a, s, &d);
+    session_model(s, a->model);
+    session_data_free(&d);
+    buf_free(&err);
+    if (a->opts.resume.pick) open_menu(a, MENU_RESUME);
+}
+
 int app_run(const app_options *opts) {
     if (!term_open()) {
         fputs("dsk: needs an interactive terminal\n", stderr);
@@ -656,21 +1147,19 @@ int app_run(const app_options *opts) {
     transcript_init(&a.tr);
     a.tr.motion = a.cfg->motion;
     pulse_init(&a.pulse, a.t0);
+    picker_init(&a.slash, LIST_ROWS);
+    picker_init(&a.menu, LIST_ROWS);
     input_init(&a.in);
     editor_init(&a.ed);
     term_size sz = term_get_size();
     screen_init(&a.scr, sz.cols, sz.rows, term_get_caps()->truecolor);
-    if (a.cfg->api_key) {
-        a.api = ds_client_new(a.loop, &(ds_config){a.cfg->api_key, a.cfg->base_url, 0, 0});
-        agent_config ac = {
-            .loop = a.loop,
-            .client = a.api,
-            .params = config_params(a.cfg),
-            .cwd = ".",
-            .policy = AG_ASK_USER,
-        };
-        a.agent = agent_new(&ac, on_agent, &a);
-    }
+
+    snprintf(a.model, sizeof(a.model), "%s", a.cfg->model);
+    a.provider = llm_provider_for(a.model);
+    buf why = {0};
+    use_model(&a, a.model, &why); /* without a key, dsk still opens; it says so when asked */
+    buf_free(&why);
+    if (!a.opts.debug_keys) start_session(&a);
 
     loop_watch(a.loop, term_input_fd(), LOOP_READ, on_stdin, &a);
     loop_on_signal(a.loop, SIGWINCH, on_resize, &a);
@@ -681,10 +1170,15 @@ int app_run(const app_options *opts) {
     loop_run(a.loop);
 
     term_close();
+    if (a.agent && agent_busy(a.agent)) agent_cancel(a.agent); /* keep what was said */
+    save(&a);
     agent_free(a.agent); /* stops a running command before anything else goes */
-    ds_client_free(a.api);
+    session_close(a.session);
+    llm_close(a.client);
     loop_free(a.loop);
     transcript_free(&a.tr);
+    picker_free(&a.slash);
+    picker_free(&a.menu);
     screen_free(&a.scr);
     editor_free(&a.ed);
     input_free(&a.in);

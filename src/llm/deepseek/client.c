@@ -1,6 +1,4 @@
-#include "api/client.h"
-
-#include "api/request.h"
+#include "llm/deepseek/deepseek.h"
 #include "net/http.h"
 
 #include <curl/curl.h>
@@ -11,10 +9,14 @@
 #define MAX_ERROR_BODY (64u * 1024u)
 #define MAX_RETRY_WAIT 60000u
 
+typedef struct ds_client ds_client;
+typedef struct ds_stream ds_stream;
+
 struct ds_stream {
+    llm_stream base;
     ds_client *client;
     ds_stream *next;
-    ds_event_fn fn;
+    llm_event_fn fn;
     void *ud;
     char *body;
     size_t body_len;
@@ -30,6 +32,7 @@ struct ds_stream {
 };
 
 struct ds_client {
+    llm_client base;
     loop *loop;
     http_client *http;
     char *url;
@@ -59,15 +62,15 @@ static void destroy_stream(ds_stream *s) {
 }
 
 /* Forward decoder events unless the caller has cancelled. */
-static void relay(const ds_event *ev, void *ud) {
+static void relay(const llm_event *ev, void *ud) {
     ds_stream *s = ud;
     if (s->cancelled || s->finished) return;
-    if (ev->kind == DS_EV_DONE || ev->kind == DS_EV_ERROR) s->finished = true;
+    if (ev->kind == LLM_EV_DONE || ev->kind == LLM_EV_ERROR) s->finished = true;
     s->fn(ev, s->ud);
 }
 
-static void finish_with_error(ds_stream *s, str message, int status) {
-    ds_event ev = {.kind = DS_EV_ERROR, .text = message, .status = status};
+static void finish_with_error(ds_stream *s, str message, int status, llm_error kind) {
+    llm_event ev = {.kind = LLM_EV_ERROR, .text = message, .status = status, .error = kind};
     relay(&ev, s);
 }
 
@@ -134,11 +137,11 @@ static void on_done(http_request *r, const http_result *res, void *ud) {
         ds_decoder_finish(&s->dec); /* emits DONE or ERROR */
     } else if (!s->dec.emitted && s->attempt < c->max_attempts && retryable(res, status)) {
         uint64_t delay = retry_delay(s, res);
-        ds_event ev = {.kind = DS_EV_RETRY,
-                       .attempt = s->attempt + 1,
-                       .max_attempts = c->max_attempts,
-                       .delay_ms = delay,
-                       .status = (int)status};
+        llm_event ev = {.kind = LLM_EV_RETRY,
+                        .attempt = s->attempt + 1,
+                        .max_attempts = c->max_attempts,
+                        .delay_ms = delay,
+                        .status = (int)status};
         relay(&ev, s);
         if (!s->cancelled) {
             s->timer = loop_timer(c->loop, delay, 0, on_retry_timer, s);
@@ -146,17 +149,17 @@ static void on_done(http_request *r, const http_result *res, void *ud) {
         }
     } else if (res->curl_code == CURLE_OK) {
         buf msg = {0};
-        ds_error_message(status, buf_str(&s->error_body), &msg);
-        finish_with_error(s, buf_str(&msg), (int)status);
+        llm_error kind = ds_error_message(status, buf_str(&s->error_body), &msg);
+        finish_with_error(s, buf_str(&msg), (int)status, kind);
         buf_free(&msg);
     } else {
         char msg[CURL_ERROR_SIZE + 64];
         snprintf(msg, sizeof(msg), "%s: %s",
                  s->dec.emitted ? "connection lost" : "couldn't connect", res->error);
-        finish_with_error(s, str_from(msg), 0);
+        finish_with_error(s, str_from(msg), 0, LLM_ERR_NETWORK);
     }
     if (s->cancelled) return; /* a deferred free is already scheduled */
-    if (!s->finished) finish_with_error(s, S("the request ended unexpectedly"), 0);
+    if (!s->finished) finish_with_error(s, S("the request ended unexpectedly"), 0, LLM_ERR_OTHER);
     unlink_stream(c, s);
     destroy_stream(s);
 }
@@ -175,8 +178,9 @@ static void start_attempt(ds_stream *s) {
     s->req = http_post(c->http, c->url, headers, str_make(s->body, s->body_len), &cb, s);
 }
 
-ds_client *ds_client_new(loop *l, const ds_config *cfg) {
+static llm_client *ds_open(loop *l, const llm_config *cfg) {
     ds_client *c = xcalloc(1, sizeof(*c));
+    c->base.provider = &LLM_DEEPSEEK;
     c->loop = l;
     c->http = http_client_new(l);
     const char *base = cfg->base_url && *cfg->base_url ? cfg->base_url : DS_DEFAULT_BASE_URL;
@@ -192,11 +196,11 @@ ds_client *ds_client_new(loop *l, const ds_config *cfg) {
     c->max_attempts = cfg->max_attempts > 0 ? cfg->max_attempts : 4;
     c->backoff_ms = cfg->backoff_ms ? cfg->backoff_ms : 1000;
     c->rng = (uint32_t)loop_now() | 1u;
-    return c;
+    return &c->base;
 }
 
-void ds_client_free(ds_client *c) {
-    if (!c) return;
+static void ds_close(llm_client *base) {
+    ds_client *c = (ds_client *)base;
     while (c->streams) {
         ds_stream *s = c->streams;
         c->streams = s->next;
@@ -214,14 +218,16 @@ static void on_bad_request(loop *l, void *ud) {
     UNUSED(l);
     ds_stream *s = ud;
     s->timer = 0;
-    finish_with_error(s, S("the tool definitions are not a valid JSON array"), 0);
+    finish_with_error(s, S("a tool's argument schema isn't valid JSON"), 0, LLM_ERR_BAD_REQUEST);
     unlink_stream(s->client, s);
     destroy_stream(s);
 }
 
-ds_stream *ds_chat(ds_client *c, const ds_params *p, const ds_message *msgs, size_t n,
-                   ds_event_fn fn, void *ud) {
+static llm_stream *ds_chat(llm_client *base, const llm_params *p, const llm_message *msgs, size_t n,
+                           llm_event_fn fn, void *ud) {
+    ds_client *c = (ds_client *)base;
     ds_stream *s = xcalloc(1, sizeof(*s));
+    s->base.provider = &LLM_DEEPSEEK;
     s->client = c;
     s->fn = fn;
     s->ud = ud;
@@ -229,12 +235,12 @@ ds_stream *ds_chat(ds_client *c, const ds_params *p, const ds_message *msgs, siz
     s->next = c->streams;
     c->streams = s;
     if (!s->body) {
-        /* report on the next tick so callers never get events before ds_chat returns */
+        /* report on the next tick so callers never get events before llm_chat returns */
         s->timer = loop_timer(c->loop, 0, 0, on_bad_request, s);
-        return s;
+        return &s->base;
     }
     start_attempt(s);
-    return s;
+    return &s->base;
 }
 
 static void on_deferred_free(loop *l, void *ud) {
@@ -244,7 +250,8 @@ static void on_deferred_free(loop *l, void *ud) {
     destroy_stream(s);
 }
 
-void ds_cancel(ds_stream *s) {
+static void ds_cancel(llm_stream *base) {
+    ds_stream *s = (ds_stream *)base;
     if (!s || s->cancelled || s->finished) return;
     s->cancelled = true;
     http_cancel(s->req);
@@ -253,3 +260,15 @@ void ds_cancel(ds_stream *s) {
     /* we may be deep inside this stream's own callbacks: free it from the loop */
     s->timer = loop_timer(s->client->loop, 0, 0, on_deferred_free, s);
 }
+
+const llm_provider LLM_DEEPSEEK = {
+    .name = "deepseek",
+    .label = "DeepSeek",
+    .key_env = "DEEPSEEK_API_KEY",
+    .url_env = "DEEPSEEK_BASE_URL",
+    .open = ds_open,
+    .close = ds_close,
+    .chat = ds_chat,
+    .cancel = ds_cancel,
+    .cost = ds_cost,
+};

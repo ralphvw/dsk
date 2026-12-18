@@ -2,10 +2,12 @@
 #define DSK_APP_HEADLESS_H
 
 #include "app/config.h"
+#include "app/resume.h"
 
 typedef struct {
     bool verbose; /* the chain of thought and token usage on stderr */
     bool yes;     /* approve every tool call; otherwise those that need asking are refused */
+    resume_options resume;
 } headless_options;
 
 /*

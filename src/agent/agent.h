@@ -1,7 +1,7 @@
 #ifndef DSK_AGENT_AGENT_H
 #define DSK_AGENT_AGENT_H
 
-#include "api/client.h"
+#include "llm/llm.h"
 #include "tools/tool.h"
 
 /*
@@ -23,7 +23,9 @@ typedef enum {
     AG_ASK,       /* job: waiting for agent_answer() */
     AG_TOOL_RUN,  /* job: approved and running */
     AG_TOOL_DONE, /* job: finished; its result is ready */
-    AG_ERROR,     /* text, status: the request failed */
+    AG_COMPACT,   /* automatic: summarizing the conversation to make room has begun */
+    AG_COMPACTED, /* text: the summary, usage: what it cost; the history is now just that */
+    AG_ERROR,     /* text, status, error: the request failed */
     AG_DONE,      /* reason: the turn is over */
 } ag_event_kind;
 
@@ -33,16 +35,20 @@ typedef enum {
     AG_END_CANCELLED, /* the user stopped it */
     AG_END_FAILED,    /* the request failed */
     AG_END_LIMIT,     /* too many tool rounds in one turn */
+    AG_END_COMPACTED, /* agent_compact() finished */
 } ag_end;
 
 typedef struct {
     ag_event_kind kind;
     str text;
     int status;
+    llm_error error;
+    bool automatic;
     int attempt, max_attempts;
     uint64_t delay_ms;
-    const ds_usage *usage;
+    const llm_usage *usage;
     const char *finish_reason;
+    long tokens_before;  /* AG_COMPACTED: the context it replaced */
     const tool_job *job; /* valid until the event after its AG_TOOL_DONE */
     ag_end reason;
 } ag_event;
@@ -63,8 +69,9 @@ typedef enum {
 
 typedef struct {
     loop *loop;
-    ds_client *client;
-    ds_params params; /* tools are added by the agent */
+    llm_client *client;
+    llm_params params;   /* tools are added by the agent */
+    long context_window; /* the model's, in tokens; 0 if unknown: no automatic compaction */
     const char *cwd;
     ag_policy policy;
     const char *system_prompt; /* NULL for the built-in one */
@@ -74,12 +81,34 @@ typedef struct {
 agent *agent_new(const agent_config *cfg, ag_event_fn fn, void *ud);
 void agent_free(agent *a);
 
-/* Start a turn. Ignored while one is running. */
+/* Start a turn. Ignored while one is running. Compacts first if the context is nearly full. */
 void agent_send(agent *a, str text);
+/* Summarize the conversation and carry on from the summary alone, to free up context.
+   `focus` (may be empty) says what the summary should keep. Ends with AG_END_COMPACTED. */
+void agent_compact(agent *a, str focus);
 /* Answer the pending AG_ASK. */
 void agent_answer(agent *a, ag_answer answer);
 /* Stop the turn: the stream, the prompt or the running command. */
 void agent_cancel(agent *a);
+
+/* The conversation so far, the system prompt first. Only appended to, except by
+   agent_compact (which leaves just the system prompt), restore and reset. */
+const llm_message *agent_history(const agent *a, size_t *n);
+/* The summary standing in for the conversation before the last compaction, or NULL. */
+const char *agent_summary(const agent *a);
+/* About how many tokens the next request will send. */
+long agent_context(const agent *a);
+
+/* While idle: carry on an earlier conversation (system messages in it are ignored;
+   calls left unanswered are marked as never run). */
+void agent_restore(agent *a, const llm_message *msgs, size_t n, const char *summary);
+/* While idle: forget the conversation and any "don't ask again" grants. */
+void agent_reset(agent *a);
+/* While idle: talk to another model from now on. */
+void agent_use(agent *a, llm_client *client, const char *model, long context_window);
+
+/* A message the agent wrote itself (a nudge to carry on after compacting), not the user. */
+bool agent_internal_message(const llm_message *m);
 
 bool agent_busy(const agent *a);
 bool agent_asking(const agent *a);

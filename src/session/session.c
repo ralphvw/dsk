@@ -1,0 +1,555 @@
+#include "session/session.h"
+
+#include "yyjson.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define VERSION     1
+#define TITLE_BYTES 100
+#define SCAN_BYTES  (64u * 1024u) /* how far into a file to look for its title */
+#define MAX_FILE    (512u << 20)
+
+struct session {
+    char *dir;
+    char *path;
+    char *cwd;
+    char *model;
+    char id[40];
+    int fd;       /* -1 until there's something to write */
+    size_t saved; /* history messages already written; the system prompt counts as saved */
+    char error[160];
+};
+
+/* ---- places ----------------------------------------------------------------- */
+
+static const char *env(const char *name) {
+    const char *v = getenv(name);
+    return v && *v ? v : NULL;
+}
+
+static bool data_home(buf *out) {
+    if (env("DSK_HOME")) {
+        buf_puts(out, env("DSK_HOME"));
+    } else if (env("XDG_DATA_HOME")) {
+        buf_printf(out, "%s/dsk", env("XDG_DATA_HOME"));
+    } else if (env("HOME")) {
+        buf_printf(out, "%s/.local/share/dsk", env("HOME"));
+    } else {
+        return false;
+    }
+    return true;
+}
+
+bool session_dir(const char *cwd, buf *out) {
+    buf_clear(out);
+    if (!data_home(out)) return false;
+    char real[PATH_MAX];
+    if (!realpath(cwd ? cwd : ".", real)) snprintf(real, sizeof(real), "%s", cwd ? cwd : ".");
+    buf_puts(out, "/sessions/");
+    for (const char *p = real; *p; p++) /* one folder per project: /a/b -> -a-b */
+        buf_putc(out, *p == '/' ? '-' : *p);
+    return true;
+}
+
+static bool make_dirs(char *path) {
+    for (char *p = path + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = '\0';
+        bool ok = mkdir(path, 0700) == 0 || errno == EEXIST;
+        *p = '/';
+        if (!ok) return false;
+    }
+    return mkdir(path, 0700) == 0 || errno == EEXIST;
+}
+
+static void new_id(char *out, size_t size) {
+    time_t now = time(NULL);
+    struct tm tm;
+    localtime_r(&now, &tm);
+    char stamp[20];
+    strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &tm);
+    unsigned rnd = (unsigned)getpid() ^ (unsigned)now;
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        unsigned char b[2];
+        if (read(fd, b, sizeof(b)) == (ssize_t)sizeof(b)) rnd = (unsigned)(b[0] << 8 | b[1]);
+        close(fd);
+    }
+    snprintf(out, size, "%s-%04x", stamp, rnd & 0xFFFFu);
+}
+
+/* ---- writing ------------------------------------------------------------------ */
+
+static void set_error(session *s, const char *what) {
+    if (!s->error[0]) snprintf(s->error, sizeof(s->error), "%s: %s", what, strerror(errno));
+}
+
+static bool write_all(int fd, const char *p, size_t n) {
+    while (n) {
+        ssize_t k = write(fd, p, n);
+        if (k < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        p += k;
+        n -= (size_t)k;
+    }
+    return true;
+}
+
+/* Append one record as one line, in one write: whole or (on a crash) torn, never interleaved. */
+static void write_record(session *s, yyjson_mut_doc *doc);
+
+static void write_header(session *s) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *o = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, o);
+    yyjson_mut_obj_add_str(doc, o, "type", "session");
+    yyjson_mut_obj_add_int(doc, o, "version", VERSION);
+    yyjson_mut_obj_add_str(doc, o, "id", s->id);
+    yyjson_mut_obj_add_str(doc, o, "cwd", s->cwd);
+    yyjson_mut_obj_add_str(doc, o, "model", s->model);
+    yyjson_mut_obj_add_int(doc, o, "time", (int64_t)time(NULL));
+    write_record(s, doc);
+}
+
+static bool ensure_open(session *s) {
+    if (s->fd >= 0) return true;
+    if (s->error[0] || !s->dir) return false;
+    if (!make_dirs(s->dir)) {
+        set_error(s, "couldn't make the sessions folder");
+        return false;
+    }
+    s->fd = open(s->path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (s->fd < 0) {
+        set_error(s, "couldn't create the session file");
+        return false;
+    }
+    write_header(s);
+    return true;
+}
+
+static void write_record(session *s, yyjson_mut_doc *doc) {
+    size_t len = 0;
+    char *json = yyjson_mut_write(doc, 0, &len);
+    yyjson_mut_doc_free(doc);
+    if (!json) die("out of memory");
+    if (s->fd >= 0 || ensure_open(s)) {
+        json = realloc(json, len + 1);
+        if (!json) die("out of memory");
+        json[len] = '\n';
+        if (!write_all(s->fd, json, len + 1)) set_error(s, "couldn't save the session");
+    }
+    free(json);
+}
+
+static const char *role_name(llm_role r) {
+    switch (r) {
+    case LLM_SYSTEM: return "system";
+    case LLM_USER: return "user";
+    case LLM_ASSISTANT: return "assistant";
+    case LLM_TOOL: return "tool";
+    }
+    return "user";
+}
+
+static void add_opt(yyjson_mut_doc *doc, yyjson_mut_val *o, const char *key, const char *v) {
+    if (v) yyjson_mut_obj_add_str(doc, o, key, v);
+}
+
+static void write_message(session *s, const llm_message *m) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *o = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, o);
+    yyjson_mut_obj_add_str(doc, o, "type", "message");
+    yyjson_mut_obj_add_str(doc, o, "role", role_name(m->role));
+    add_opt(doc, o, "content", m->content);
+    add_opt(doc, o, "reasoning", m->reasoning);
+    if (m->ntool_calls) {
+        yyjson_mut_val *calls = yyjson_mut_obj_add_arr(doc, o, "tool_calls");
+        for (size_t i = 0; i < m->ntool_calls; i++) {
+            yyjson_mut_val *c = yyjson_mut_arr_add_obj(doc, calls);
+            add_opt(doc, c, "id", m->tool_calls[i].id);
+            add_opt(doc, c, "name", m->tool_calls[i].name);
+            add_opt(doc, c, "arguments", m->tool_calls[i].arguments);
+        }
+    }
+    add_opt(doc, o, "tool_call_id", m->tool_call_id);
+    add_opt(doc, o, "summary", m->summary);
+    if (m->is_error) yyjson_mut_obj_add_bool(doc, o, "error", true);
+    yyjson_mut_obj_add_int(doc, o, "time", (int64_t)time(NULL));
+    write_record(s, doc);
+}
+
+/* ---- reading ------------------------------------------------------------------ */
+
+static char *json_dup(yyjson_val *obj, const char *key) {
+    yyjson_val *v = yyjson_obj_get(obj, key);
+    return yyjson_is_str(v) ? xstrndup(yyjson_get_str(v), yyjson_get_len(v)) : NULL;
+}
+
+static bool parse_role(const char *name, llm_role *out) {
+    static const char *const NAMES[] = {"system", "user", "assistant", "tool"};
+    for (int i = 0; i < 4; i++) {
+        if (name && !strcmp(name, NAMES[i])) {
+            *out = (llm_role)i;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool parse_message(yyjson_val *o, llm_message *m) {
+    *m = (llm_message){0};
+    if (!parse_role(yyjson_get_str(yyjson_obj_get(o, "role")), &m->role)) return false;
+    m->content = json_dup(o, "content");
+    m->reasoning = json_dup(o, "reasoning");
+    m->tool_call_id = json_dup(o, "tool_call_id");
+    m->summary = json_dup(o, "summary");
+    m->is_error = yyjson_get_bool(yyjson_obj_get(o, "error"));
+    yyjson_val *calls = yyjson_obj_get(o, "tool_calls");
+    size_t n = yyjson_arr_size(calls);
+    if (n) {
+        m->tool_calls = xcalloc(n, sizeof(llm_tool_call));
+        size_t i, max;
+        yyjson_val *c;
+        yyjson_arr_foreach(calls, i, max, c) {
+            m->tool_calls[m->ntool_calls++] = (llm_tool_call){
+                .id = json_dup(c, "id"),
+                .name = json_dup(c, "name"),
+                .arguments = json_dup(c, "arguments"),
+            };
+        }
+    }
+    return true;
+}
+
+static bool read_file(const char *path, size_t limit, buf *out) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char chunk[16384];
+    ssize_t n;
+    while (out->len < limit && (n = read(fd, chunk, sizeof(chunk))) != 0) {
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return false;
+        }
+        buf_append(out, chunk, MIN((size_t)n, limit - out->len));
+    }
+    close(fd);
+    return true;
+}
+
+typedef void (*record_fn)(yyjson_val *rec, const char *type, void *ud);
+
+/* Call `fn` for each record that parses; a line that doesn't is skipped. */
+static void each_record(str text, record_fn fn, void *ud) {
+    size_t start = 0;
+    for (size_t i = 0; i <= text.n; i++) {
+        if (i < text.n && text.p[i] != '\n') continue;
+        if (i > start) {
+            yyjson_doc *doc = yyjson_read(text.p + start, i - start, 0);
+            yyjson_val *rec = yyjson_doc_get_root(doc);
+            const char *type = yyjson_get_str(yyjson_obj_get(rec, "type"));
+            if (type) fn(rec, type, ud);
+            yyjson_doc_free(doc);
+        }
+        start = i + 1;
+    }
+}
+
+typedef struct {
+    session_data *d;
+    size_t cap;
+} loader;
+
+static void load_record(yyjson_val *rec, const char *type, void *ud) {
+    loader *l = ud;
+    session_data *d = l->d;
+    if (!strcmp(type, "message")) {
+        llm_message m;
+        if (!parse_message(rec, &m)) return;
+        ARRAY_GROW(d->messages, l->cap, d->n + 1);
+        d->messages[d->n++] = m;
+    } else if (!strcmp(type, "compact")) {
+        char *summary = json_dup(rec, "summary");
+        if (!summary) return;
+        free(d->summary);
+        d->summary = summary;
+        d->context_from = d->n;
+    } else if (!strcmp(type, "session") || !strcmp(type, "model")) {
+        const char *model = yyjson_get_str(yyjson_obj_get(rec, "model"));
+        if (model) snprintf(d->model, sizeof(d->model), "%s", model);
+    }
+}
+
+void session_parse(str text, session_data *data) {
+    memset(data, 0, sizeof(*data));
+    loader l = {data, 0};
+    each_record(text, load_record, &l);
+}
+
+void session_data_free(session_data *d) {
+    for (size_t i = 0; i < d->n; i++)
+        llm_message_free(&d->messages[i]);
+    free(d->messages);
+    free(d->summary);
+    memset(d, 0, sizeof(*d));
+}
+
+/* ---- sessions -------------------------------------------------------------------- */
+
+static session *alloc_session(const char *cwd, const char *model, const char *id) {
+    session *s = xcalloc(1, sizeof(*s));
+    s->fd = -1;
+    s->saved = 1;
+    char real[PATH_MAX];
+    if (!realpath(cwd ? cwd : ".", real)) snprintf(real, sizeof(real), "%s", cwd ? cwd : ".");
+    s->cwd = xstrndup(real, strlen(real));
+    s->model = xstrndup(model ? model : "", model ? strlen(model) : 0);
+    snprintf(s->id, sizeof(s->id), "%s", id);
+    buf dir = {0};
+    if (session_dir(cwd, &dir)) {
+        buf path = {0};
+        buf_printf(&path, "%s/%s.jsonl", dir.data, s->id);
+        s->dir = dir.data;
+        s->path = path.data;
+    } else {
+        snprintf(s->error, sizeof(s->error), "there's no home folder to save sessions in");
+    }
+    return s;
+}
+
+session *session_new(const char *cwd, const char *model) {
+    char id[40];
+    new_id(id, sizeof(id));
+    return alloc_session(cwd, model, id);
+}
+
+static bool is_session_file(const char *name, size_t *stem) {
+    size_t n = strlen(name);
+    if (n <= 6 || strcmp(name + n - 6, ".jsonl") != 0 || name[0] == '.') return false;
+    *stem = n - 6;
+    return true;
+}
+
+session *session_open(const char *cwd, const char *id, session_data *data, buf *err) {
+    memset(data, 0, sizeof(*data));
+    buf dir = {0};
+    if (!session_dir(cwd, &dir)) {
+        buf_puts(err, "there's no home folder to keep sessions in");
+        buf_free(&dir);
+        return NULL;
+    }
+    /* find it: the whole id, or the one id that starts this way */
+    char found[40] = "";
+    int matches = 0;
+    size_t want = strlen(id);
+    DIR *d = opendir(dir.data);
+    for (struct dirent *e; d && (e = readdir(d));) {
+        size_t stem;
+        if (!is_session_file(e->d_name, &stem) || stem >= sizeof(found)) continue;
+        if (stem == want && !strncmp(e->d_name, id, want)) { /* exact wins outright */
+            snprintf(found, sizeof(found), "%.*s", (int)stem, e->d_name);
+            matches = 1;
+            break;
+        }
+        if (want && want < stem && !strncmp(e->d_name, id, want)) {
+            snprintf(found, sizeof(found), "%.*s", (int)stem, e->d_name);
+            matches++;
+        }
+    }
+    if (d) closedir(d);
+    buf_free(&dir);
+    if (matches != 1) {
+        buf_printf(err,
+                   matches ? "more than one session starts with \"%s\""
+                           : "there's no session \"%s\" for this folder",
+                   id);
+        return NULL;
+    }
+
+    session *s = alloc_session(cwd, NULL, found);
+    buf text = {0};
+    if (!read_file(s->path, MAX_FILE, &text)) {
+        buf_printf(err, "couldn't read session %s: %s", found, strerror(errno));
+        buf_free(&text);
+        session_close(s);
+        return NULL;
+    }
+    session_parse(buf_str(&text), data);
+    buf_free(&text);
+    free(s->model);
+    s->model = xstrndup(data->model, strlen(data->model));
+    s->fd = open(s->path, O_WRONLY | O_APPEND | O_CLOEXEC);
+    if (s->fd < 0) set_error(s, "couldn't open the session to add to it");
+    return s;
+}
+
+void session_close(session *s) {
+    if (!s) return;
+    if (s->fd >= 0) close(s->fd);
+    free(s->dir);
+    free(s->path);
+    free(s->cwd);
+    free(s->model);
+    free(s);
+}
+
+const char *session_id(const session *s) {
+    return s->id;
+}
+
+const char *session_error(const session *s) {
+    return s->error[0] ? s->error : NULL;
+}
+
+void session_follow(session *s, const llm_message *history, size_t n) {
+    if (n < s->saved) s->saved = n; /* the agent took back a message it hadn't kept */
+    for (size_t i = MAX(s->saved, 1); i < n; i++)
+        if (history[i].role != LLM_SYSTEM) write_message(s, &history[i]);
+    s->saved = n;
+}
+
+void session_mark_saved(session *s, size_t n) {
+    s->saved = n;
+}
+
+void session_compacted(session *s, const char *summary, size_t n) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *o = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, o);
+    yyjson_mut_obj_add_str(doc, o, "type", "compact");
+    yyjson_mut_obj_add_str(doc, o, "summary", summary ? summary : "");
+    yyjson_mut_obj_add_int(doc, o, "time", (int64_t)time(NULL));
+    write_record(s, doc);
+    s->saved = n;
+}
+
+void session_model(session *s, const char *model) {
+    if (!model || !strcmp(model, s->model)) return;
+    free(s->model);
+    s->model = xstrndup(model, strlen(model));
+    if (s->fd < 0) return; /* the header will say */
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *o = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, o);
+    yyjson_mut_obj_add_str(doc, o, "type", "model");
+    yyjson_mut_obj_add_str(doc, o, "model", model);
+    yyjson_mut_obj_add_int(doc, o, "time", (int64_t)time(NULL));
+    write_record(s, doc);
+}
+
+/* ---- listing ---------------------------------------------------------------------- */
+
+/* One line of at most TITLE_BYTES, whitespace runs folded to a space. */
+static void make_title(const char *text, char *out, size_t size) {
+    buf b = {0};
+    bool space = false;
+    for (const char *p = text; *p && b.len < TITLE_BYTES + 8; p++) {
+        if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+            space = b.len > 0;
+            continue;
+        }
+        if (space) buf_putc(&b, ' ');
+        space = false;
+        buf_putc(&b, *p);
+    }
+    str t = buf_str(&b);
+    if (t.n > TITLE_BYTES) {
+        size_t cut = TITLE_BYTES;
+        while (cut && ((unsigned char)t.p[cut] & 0xC0) == 0x80) /* not mid-character */
+            cut--;
+        snprintf(out, size, "%.*s…", (int)cut, t.p);
+    } else {
+        snprintf(out, size, "%.*s", (int)t.n, t.p ? t.p : "");
+    }
+    buf_free(&b);
+}
+
+typedef struct {
+    session_info *info;
+    bool have_title;
+} titler;
+
+static void title_record(yyjson_val *rec, const char *type, void *ud) {
+    titler *t = ud;
+    if (t->have_title || strcmp(type, "message") != 0) return;
+    const char *role = yyjson_get_str(yyjson_obj_get(rec, "role"));
+    if (!role || strcmp(role, "user") != 0) return;
+    const char *content = yyjson_get_str(yyjson_obj_get(rec, "content"));
+    if (!content) return;
+    make_title(content, t->info->title, sizeof(t->info->title));
+    t->have_title = true;
+}
+
+static int newest_first(const void *a, const void *b) {
+    const session_info *x = a, *y = b;
+    if (x->updated != y->updated) return x->updated < y->updated ? 1 : -1;
+    return strcmp(y->id, x->id);
+}
+
+size_t session_list(const char *cwd, session_info **out) {
+    *out = NULL;
+    buf dir = {0};
+    if (!session_dir(cwd, &dir)) {
+        buf_free(&dir);
+        return 0;
+    }
+    size_t n = 0, cap = 0;
+    DIR *d = opendir(dir.data);
+    for (struct dirent *e; d && (e = readdir(d));) {
+        size_t stem;
+        if (!is_session_file(e->d_name, &stem) || stem >= sizeof((*out)->id)) continue;
+        buf path = {0};
+        buf_printf(&path, "%s/%s", dir.data, e->d_name);
+        struct stat st;
+        buf head = {0};
+        if (stat(path.data, &st) == 0 && read_file(path.data, SCAN_BYTES, &head)) {
+            session_info info = {.updated = st.st_mtime};
+            snprintf(info.id, sizeof(info.id), "%.*s", (int)stem, e->d_name);
+            titler t = {&info, false};
+            each_record(buf_str(&head), title_record, &t);
+            if (t.have_title) { /* a session that never got a word in isn't worth listing */
+                ARRAY_GROW(*out, cap, n + 1);
+                (*out)[n++] = info;
+            }
+        }
+        buf_free(&head);
+        buf_free(&path);
+    }
+    if (d) closedir(d);
+    buf_free(&dir);
+    if (n) qsort(*out, n, sizeof(**out), newest_first);
+    return n;
+}
+
+void session_age(time_t then, time_t now, char *out, size_t size) {
+    long d = (long)(now - then);
+    if (d < 60) {
+        snprintf(out, size, "just now");
+    } else if (d < 3600) {
+        snprintf(out, size, "%ldm ago", d / 60);
+    } else if (d < 86400) {
+        snprintf(out, size, "%ldh ago", d / 3600);
+    } else if (d < 2 * 86400) {
+        snprintf(out, size, "yesterday");
+    } else if (d < 7 * 86400) {
+        snprintf(out, size, "%ldd ago", d / 86400);
+    } else {
+        struct tm a, b;
+        localtime_r(&then, &a);
+        localtime_r(&now, &b);
+        strftime(out, size, a.tm_year == b.tm_year ? "%e %b" : "%e %b %Y", &a);
+        if (out[0] == ' ') memmove(out, out + 1, strlen(out));
+    }
+}

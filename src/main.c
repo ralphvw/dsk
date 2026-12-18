@@ -10,6 +10,8 @@ static void usage(FILE *f) {
     fputs("usage: dsk [options] [-p prompt]\n"
           "\n"
           "  -p, --print PROMPT  answer once and exit; '-' reads the prompt from stdin\n"
+          "  -c, --continue      carry on the latest conversation in this folder\n"
+          "  -r, --resume [ID]   carry on an earlier one: pick from a list, or give its id\n"
           "  -m, --model NAME    deepseek-flash (default) or deepseek-v4-pro\n"
           "      --effort LEVEL  reasoning effort: low, high or max\n"
           "      --no-think      answer without thinking first\n"
@@ -19,7 +21,7 @@ static void usage(FILE *f) {
           "      --version       print the version\n"
           "\n"
           "environment: DEEPSEEK_API_KEY (required), DEEPSEEK_BASE_URL, DSK_MODEL,\n"
-          "             DSK_REDUCE_MOTION (calmer screen)\n",
+          "             DSK_HOME (where sessions are kept), DSK_REDUCE_MOTION (calmer screen)\n",
           f);
 }
 
@@ -33,18 +35,26 @@ int main(int argc, char **argv) {
     app_options opts = {0};
     const char *prompt = NULL;
     headless_options hopts = {0};
+    resume_options resume = {0};
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         bool has_value = i + 1 < argc;
         if (is(a, "-p", "--print") && has_value) {
             prompt = argv[++i];
+        } else if (is(a, "-c", "--continue")) {
+            resume.last = true;
+        } else if (is(a, "-r", "--resume")) {
+            if (has_value && argv[i + 1][0] != '-')
+                resume.id = argv[++i];
+            else
+                resume.pick = true;
         } else if (is(a, "-m", "--model") && has_value) {
             cfg.model = argv[++i];
         } else if (is(a, NULL, "--effort") && has_value) {
             cfg.effort = argv[++i];
         } else if (is(a, NULL, "--no-think")) {
-            cfg.thinking = DS_THINK_OFF;
+            cfg.thinking = LLM_THINK_OFF;
         } else if (is(a, "-v", "--verbose")) {
             hopts.verbose = true;
         } else if (is(a, "-y", "--yes")) {
@@ -64,6 +74,7 @@ int main(int argc, char **argv) {
         }
     }
     if (!prompt && !isatty(STDIN_FILENO)) prompt = "-"; /* echo hi | dsk */
+    hopts.resume = opts.resume = resume;
     if (prompt) return headless_run(&cfg, prompt, &hopts);
     opts.config = &cfg;
     return app_run(&opts);

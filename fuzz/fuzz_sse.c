@@ -1,12 +1,12 @@
 /* libFuzzer target: arbitrary response bytes through the SSE parser and API decoder. */
-#include "api/decode.h"
+#include "llm/deepseek/deepseek.h"
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
 
-static void on_event(const ds_event *ev, void *ud) {
+static void on_event(const llm_event *ev, void *ud) {
     size_t *n = ud;
     *n += ev->text.n;
-    if (ev->kind == DS_EV_DONE && ev->message->content) *n += 1;
+    if (ev->kind == LLM_EV_DONE && ev->message->content) *n += 1;
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {

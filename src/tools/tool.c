@@ -19,31 +19,40 @@ static const tool_def *const TOOLS[] = {&TOOL_READ_FILE, &TOOL_EDIT_FILE, &TOOL_
 
 /* ---- definitions ----------------------------------------------------------- */
 
-const char *tools_json(void) {
-    static char *json;
-    if (json) return json;
-    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
-    yyjson_mut_val *arr = yyjson_mut_arr(doc);
-    yyjson_mut_doc_set_root(doc, arr);
-    yyjson_doc *schemas[ARRAY_LEN(TOOLS)];
-    for (size_t i = 0; i < ARRAY_LEN(TOOLS); i++) {
-        const tool_def *t = TOOLS[i];
-        schemas[i] = yyjson_read(t->schema, strlen(t->schema), 0);
-        if (!schemas[i]) die("tool %s: bad schema", t->name);
-        yyjson_mut_val *o = yyjson_mut_arr_add_obj(doc, arr);
-        yyjson_mut_obj_add_str(doc, o, "type", "function");
-        yyjson_mut_val *fn = yyjson_mut_obj_add_obj(doc, o, "function");
-        yyjson_mut_obj_add_str(doc, fn, "name", t->name);
-        yyjson_mut_obj_add_str(doc, fn, "description", t->description);
-        yyjson_mut_obj_add_val(doc, fn, "parameters",
-                               yyjson_val_mut_copy(doc, yyjson_doc_get_root(schemas[i])));
+const tool_spec *tool_specs(size_t *n) {
+    static tool_spec specs[ARRAY_LEN(TOOLS)];
+    if (!specs[0].name) {
+        for (size_t i = 0; i < ARRAY_LEN(TOOLS); i++)
+            specs[i] = (tool_spec){TOOLS[i]->name, TOOLS[i]->description, TOOLS[i]->schema};
     }
-    json = yyjson_mut_write(doc, 0, NULL);
-    if (!json) die("out of memory");
-    yyjson_mut_doc_free(doc);
-    for (size_t i = 0; i < ARRAY_LEN(TOOLS); i++)
-        yyjson_doc_free(schemas[i]);
-    return json;
+    *n = ARRAY_LEN(TOOLS);
+    return specs;
+}
+
+void tool_describe(str name, str args, char verb[16], buf *subject) {
+    static const struct {
+        const char *name, *verb, *arg;
+    } HEADS[] = {
+        {"read_file", "Read", "path"},   {"edit_file", "Edit", "path"},
+        {"write_file", "Write", "path"}, {"glob", "Find", "pattern"},
+        {"grep", "Search", "pattern"},   {"bash", "Run", "command"},
+    };
+    buf_clear(subject);
+    snprintf(verb, 16, "Use");
+    const char *arg = NULL;
+    for (size_t i = 0; i < ARRAY_LEN(HEADS); i++) {
+        if (str_eq(name, str_from(HEADS[i].name))) {
+            snprintf(verb, 16, "%s", HEADS[i].verb);
+            arg = HEADS[i].arg;
+        }
+    }
+    yyjson_doc *doc = arg ? yyjson_read(args.p, args.n, 0) : NULL;
+    yyjson_val *v = yyjson_obj_get(yyjson_doc_get_root(doc), arg ? arg : "");
+    if (yyjson_is_str(v))
+        buf_append(subject, yyjson_get_str(v), yyjson_get_len(v));
+    else
+        buf_append_str(subject, name);
+    yyjson_doc_free(doc);
 }
 
 /* ---- jobs ------------------------------------------------------------------ */

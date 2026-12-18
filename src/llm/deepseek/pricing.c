@@ -1,4 +1,4 @@
-#include "api/pricing.h"
+#include "llm/deepseek/deepseek.h"
 
 #include <string.h>
 
@@ -31,12 +31,11 @@ bool ds_price_for(const char *model, time_t when, ds_price *out) {
     return false;
 }
 
-double ds_cost(const char *model, const ds_usage *u, time_t when) {
+double ds_cost(const char *model, const llm_usage *u, time_t when) {
     ds_price p;
     if (!ds_price_for(model, when, &p)) return -1.0;
-    long miss = u->cache_miss;
-    if (!u->cache_hit && !miss) miss = u->prompt; /* older responses lack the split */
-    return ((double)u->cache_hit * p.cache_hit + (double)miss * p.cache_miss +
-            (double)u->completion * p.output) /
+    long hit = MIN(u->cached, u->input), miss = u->input - hit;
+    return ((double)hit * p.cache_hit + (double)miss * p.cache_miss +
+            (double)u->output * p.output) /
            1e6;
 }
