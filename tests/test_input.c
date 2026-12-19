@@ -1,3 +1,4 @@
+#include "term/clipboard.h"
 #include "term/input.h"
 #include "test.h"
 
@@ -116,6 +117,19 @@ static void garbage_is_survivable(void) {
     CHECK_STR(str_from(decode(runaway, sizeof(runaway), false)), "");
 }
 
+static void osc52(void) {
+    buf b = {0};
+    clipboard_osc52(S("hi!"), false, &b);
+    CHECK_STR(buf_str(&b), "\x1b]52;c;aGkh\x07");
+    buf_clear(&b);
+    clipboard_osc52(S("ab"), true, &b);
+    CHECK_STR(buf_str(&b), "\x1b]52;c;YWI=\x07\x1bPtmux;\x1b\x1b]52;c;YWI=\x07\x1b\\");
+    buf_clear(&b);
+    clipboard_osc52(S("a"), false, &b);
+    CHECK_STR(buf_str(&b), "\x1b]52;c;YQ==\x07");
+    buf_free(&b);
+}
+
 int main(void) {
     RUN(plain_keys);
     RUN(escape_sequences);
@@ -125,5 +139,6 @@ int main(void) {
     RUN(bracketed_paste);
     RUN(mouse_reports);
     RUN(garbage_is_survivable);
+    RUN(osc52);
     return TEST_EXIT();
 }

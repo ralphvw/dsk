@@ -19,6 +19,8 @@
 #define MD_LINK        THEME_ACCENT
 #define MD_MATH        RGB(0xBF, 0xD9, 0xFF)
 #define MD_GUTTER      THEME_HAIRLINE
+/* bars and labels are decoration: they show, but aren't copied */
+#define DECOR(c) ((style){(c), COLOR_DEFAULT, ATTR_NOCOPY})
 
 static const uint32_t HL_COLORS[HL_COUNT] = {
     [HL_PLAIN] = RGB(0xDF, 0xDF, 0xE0),
@@ -226,7 +228,7 @@ static void begin_line(md *m, bool first) {
         if (used + cw > margin_budget(m)) break;
         used += cw;
         if (c->kind == C_QUOTE || c->kind == C_CALLOUT) {
-            rdoc_add(m->out, S("│ "), STYLE_FG(c->color));
+            rdoc_add(m->out, S("│ "), DECOR(c->color));
         } else if (c->kind == C_ITEM) {
             int w = 0;
             if (first && c->marker_pending) {
@@ -248,8 +250,7 @@ static void blank_line(md *m) {
         int cw = container_width(c);
         if (used + cw > margin_budget(m)) break;
         used += cw;
-        if (c->kind == C_QUOTE || c->kind == C_CALLOUT)
-            rdoc_add(m->out, S("│"), STYLE_FG(c->color));
+        if (c->kind == C_QUOTE || c->kind == C_CALLOUT) rdoc_add(m->out, S("│"), DECOR(c->color));
         if (c->kind == C_ITEM) /* keep a bar further in aligned with the lines around it */
             for (int k = 0; k < c->marker_width && i + 1 < m->depth; k++)
                 rdoc_add(m->out, S(" "), STYLE_DEFAULT);
@@ -378,7 +379,7 @@ static void emit_code_line(md *m, const runs *r, size_t lo, size_t hi, int width
             next = space + 1;
         }
         begin_line(m, false);
-        rdoc_add(m->out, S("│ "), STYLE_FG(MD_GUTTER));
+        rdoc_add(m->out, S("│ "), DECOR(MD_GUTTER));
         if (!first) pad(m->out, hang);
         emit_slice(m->out, r, start, cut);
         start = next;
@@ -417,8 +418,8 @@ static void flush_code(md *m) {
 
     if (lang.n && !m->no_label) {
         begin_line(m, true);
-        rdoc_add(m->out, S("│ "), STYLE_FG(MD_GUTTER));
-        add_clipped(m->out, lang, (style){THEME_TERTIARY, COLOR_DEFAULT, ATTR_ITALIC},
+        rdoc_add(m->out, S("│ "), DECOR(MD_GUTTER));
+        add_clipped(m->out, lang, (style){THEME_TERTIARY, COLOR_DEFAULT, ATTR_ITALIC | ATTR_NOCOPY},
                     MAX(content_width(m) - 2, 2));
     }
     int width = MAX(content_width(m) - 2, 2);
@@ -918,4 +919,58 @@ void md_render(str markdown, int width, rdoc *out) {
     buf_free(&m.code);
     table_free(&m.tbl);
     buf_free(&src);
+}
+
+/* A fence line: up to three spaces, then three or more ` or ~. Returns its length, or 0. */
+static size_t fence(str line, char *ch) {
+    size_t i = 0;
+    while (i < line.n && i < 3 && line.p[i] == ' ')
+        i++;
+    if (i >= line.n || (line.p[i] != '`' && line.p[i] != '~')) return 0;
+    char c = line.p[i];
+    size_t n = 0;
+    while (i + n < line.n && line.p[i + n] == c)
+        n++;
+    if (n < 3) return 0;
+    *ch = c;
+    return n;
+}
+
+bool md_last_code(str markdown, str *code) {
+    bool found = false, open = false;
+    char open_ch = 0;
+    size_t open_len = 0, body = 0;
+    for (size_t i = 0; i <= markdown.n;) {
+        size_t end = i;
+        while (end < markdown.n && markdown.p[end] != '\n')
+            end++;
+        str line = str_make(markdown.p + i, end - i);
+        char ch = 0;
+        size_t n = fence(line, &ch);
+        if (!open && n) {
+            open = true;
+            open_ch = ch;
+            open_len = n;
+            body = MIN(end + 1, markdown.n);
+        } else if (open && n >= open_len && ch == open_ch) {
+            size_t rest = i + n; /* a closing fence has nothing after it but spaces */
+            while (rest < end && (markdown.p[rest] == ' ' || markdown.p[rest] == '\t'))
+                rest++;
+            if (rest == end) {
+                open = false;
+                found = true;
+                *code = str_make(markdown.p + body, i > body ? i - 1 - body : 0);
+            }
+        }
+        if (end >= markdown.n) break;
+        i = end + 1;
+    }
+    if (open) { /* still streaming */
+        found = true;
+        size_t n = markdown.n - body;
+        while (n && markdown.p[body + n - 1] == '\n')
+            n--;
+        *code = str_make(markdown.p + body, n);
+    }
+    return found;
 }

@@ -12,6 +12,7 @@ enum {
     ATTR_UNDERLINE = 8,
     ATTR_REVERSE = 16,
     ATTR_STRIKE = 32,
+    ATTR_NOCOPY = 64, /* decoration (a gutter, a bullet): shown, but left out of copied text */
 };
 
 typedef struct {
@@ -60,6 +61,14 @@ int screen_text(screen *s, int x, int y, str text, style st, int max_x);
 void screen_set_cursor(screen *s, int x, int y, bool visible);
 /* Nothing drawn at this cell in the frame being built (out of bounds counts as not blank). */
 bool screen_blank(const screen *s, int x, int y);
+
+/* The text of cells [x0, x1] on row y of the frame being built, appended to `out`, with
+   decoration as spaces (so columns stay put) and no trailing spaces. */
+void screen_copy_text(const screen *s, int y, int x0, int x1, buf *out);
+/* The run of non-space cells around (x, y), as [*x0, *x1]. False on a space or decoration. */
+bool screen_word_at(const screen *s, int y, int x, int *x0, int *x1);
+/* Give cells [x0, x1] of row y this background, up to the last one with text in it. */
+void screen_highlight(screen *s, int y, int x0, int x1, uint32_t bg);
 
 /* Append the escape sequences for this frame to `out` and swap buffers. */
 void screen_flush(screen *s, buf *out);

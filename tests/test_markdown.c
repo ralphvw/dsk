@@ -251,6 +251,19 @@ static void survives_streaming_prefixes(void) {
     }
 }
 
+static void finds_the_last_code_block(void) {
+    str code = {0};
+    CHECK(!md_last_code(S("no code here"), &code));
+    CHECK(md_last_code(S("a\n```c\nint x;\n```\nb\n~~~\nlast\n  two\n~~~\nend"), &code));
+    CHECK_STR(code, "last\n  two");
+    CHECK(md_last_code(S("```\n```"), &code));
+    CHECK_EQ(code.n, 0);
+    CHECK(md_last_code(S("````md\n```\ninner\n```\n````"), &code)); /* longer fence wins */
+    CHECK_STR(code, "```\ninner\n```");
+    CHECK(md_last_code(S("```py\nprint(1)\n"), &code)); /* still streaming */
+    CHECK_STR(code, "print(1)");
+}
+
 int main(void) {
     RUN(paragraphs_and_inline);
     RUN(headings_and_rules);
@@ -261,6 +274,7 @@ int main(void) {
     RUN(math);
     RUN(highlighting);
     RUN(survives_streaming_prefixes);
+    RUN(finds_the_last_code_block);
     rdoc_free(&doc);
     return TEST_EXIT();
 }

@@ -12,5 +12,6 @@
 #define THEME_HAIRLINE  RGB(0x3A, 0x3A, 0x3C)
 #define THEME_ERROR     RGB(0xFF, 0x45, 0x3A)
 #define THEME_FAINT     RGB(0x1C, 0x1C, 0x1E)
+#define THEME_SELECTION RGB(0x14, 0x48, 0x7C) /* selected text: the accent, deep */
 
 #endif

@@ -7,7 +7,9 @@
 #include "app/transcript.h"
 #include "core/utf8.h"
 #include "loop/loop.h"
+#include "render/markdown.h"
 #include "session/session.h"
+#include "term/clipboard.h"
 #include "term/input.h"
 #include "term/term.h"
 #include "ui/editor.h"
@@ -26,11 +28,13 @@
 #include <unistd.h>
 
 #define ESC_TIMEOUT_MS   25
-#define FRAME_FAST_MS    16  /* something is moving quickly */
-#define AUTO_FADE_MS     420 /* the status line's "auto" coming and going */
-#define WHEEL_ROWS       3   /* rows per notch of the mouse wheel */
-#define FRAME_CALM_MS    33  /* steady motion: thinking, a working tool */
-#define FRAME_AMBIENT_MS 50  /* only the background pulse */
+#define FRAME_FAST_MS    16   /* something is moving quickly */
+#define AUTO_FADE_MS     420  /* the status line's "auto" coming and going */
+#define WHEEL_ROWS       3    /* rows per notch of the mouse wheel */
+#define CLICK_MS         400  /* a second click this soon on the same spot makes a double */
+#define TOAST_MS         1600 /* how long "Copied" stays in the status line */
+#define FRAME_CALM_MS    33   /* steady motion: thinking, a working tool */
+#define FRAME_AMBIENT_MS 50   /* only the background pulse */
 #define SPLASH_IN_MS     1100
 #define SPLASH_OUT_MS    520
 #define MARGIN           UI_MARGIN
@@ -67,11 +71,17 @@ typedef struct {
     size_t live; /* the entry being streamed (a reply or a compaction), or SIZE_MAX */
     size_t tool; /* the tool entry being worked on, or SIZE_MAX */
     bool have_usage;
-    double spent;     /* USD since dsk started */
-    bool auto_mode;   /* tool calls run without asking */
-    uint64_t auto_at; /* when it last changed, for the status line's fade */
-    bool auto_told;   /* what auto mode means has been said once */
-    bool declined;    /* the user said no: invite them to say what instead */
+    double spent;      /* USD since dsk started */
+    bool auto_mode;    /* tool calls run without asking */
+    uint64_t auto_at;  /* when it last changed, for the status line's fade */
+    bool auto_told;    /* what auto mode means has been said once */
+    int content_h;     /* rows the conversation had at the last frame */
+    bool dragging;     /* the mouse button is down on the conversation */
+    uint64_t click_at; /* the last click, to count double and triple ones */
+    int click_x, click_y, clicks;
+    char toast[64]; /* a word in the status line, like "Copied" */
+    uint64_t toast_at;
+    bool declined; /* the user said no: invite them to say what instead */
 
     picker slash; /* commands matching what's typed after a / */
     char slash_for[64];
@@ -128,7 +138,8 @@ static uint64_t frame_interval(app *a, uint64_t now) {
     if (a->opts.debug_keys) return 0;
     bool intro = now < a->t0 + SPLASH_IN_MS + 900;
     bool leaving = a->splash_out && !splash_gone(a, now);
-    bool auto_fading = a->auto_at && now < a->auto_at + AUTO_FADE_MS;
+    bool auto_fading = (a->auto_at && now < a->auto_at + AUTO_FADE_MS) ||
+                       (a->toast_at && now < a->toast_at + TOAST_MS);
     if (intro || leaving || auto_fading || transcript_fading(&a->tr, now) || waiting_for_words(a))
         return FRAME_FAST_MS;
     entry *t = tool_entry(a);
@@ -489,7 +500,8 @@ static void show_help(app *a) {
                   "- `⏎` send, `⌥⏎` new line\n"
                   "- `⇧⇥` auto mode: edits and commands run without asking\n"
                   "- `esc` stop dsk, `⌃C` clear the input or quit\n"
-                  "- `PgUp` `PgDn` or the wheel scroll; hold `⇧` to select text\n"
+                  "- `PgUp` `PgDn` or the wheel scroll\n"
+                  "- drag to select and copy (double-click a word, triple a line), `⌃V` pastes\n"
                   "\n"
                   "Conversations are saved as you go: `dsk -c` carries on the last one here.\n");
     note(a, ENTRY_INFO, buf_str(&md));
@@ -497,6 +509,117 @@ static void show_help(app *a) {
 }
 
 static void answer(app *a, int choice);
+
+static void toast(app *a, const char *text) {
+    snprintf(a->toast, sizeof(a->toast), "%s", text);
+    a->toast_at = loop_now();
+}
+
+/* Put text on the clipboard, by a local tool or else by asking the terminal. */
+static void copy_text(app *a, str text, const char *what) {
+    if (!text.n) return;
+    if (!clipboard_copy(text)) {
+        buf seq = {0};
+        clipboard_osc52(text, getenv("TMUX") != NULL, &seq);
+        term_write(seq.data, seq.len);
+        buf_free(&seq);
+    }
+    size_t lines = 1;
+    for (size_t i = 0; i < text.n; i++)
+        lines += text.p[i] == '\n';
+    char msg[64];
+    if (what)
+        snprintf(msg, sizeof(msg), "Copied %s", what);
+    else if (lines > 1)
+        snprintf(msg, sizeof(msg), "Copied %zu lines", lines);
+    else
+        snprintf(msg, sizeof(msg), "Copied");
+    toast(a, msg);
+}
+
+/* /copy: the last reply as written (markdown), or the last code block in it. */
+static void copy_reply(app *a, const char *arg) {
+    const entry *e = NULL;
+    for (size_t i = a->tr.n; i-- > 0;)
+        if (a->tr.entries[i].kind == ENTRY_ASSISTANT && a->tr.entries[i].text.len) {
+            e = &a->tr.entries[i];
+            break;
+        }
+    if (!e) {
+        note(a, ENTRY_NOTE, S("There's no reply to copy yet."));
+        return;
+    }
+    str text = buf_str(&e->text);
+    if (!strcmp(arg, "code")) {
+        str code;
+        if (!md_last_code(text, &code)) {
+            note(a, ENTRY_NOTE, S("The last reply has no code block."));
+            return;
+        }
+        copy_text(a, code, "the code");
+    } else if (arg[0]) {
+        note(a, ENTRY_NOTE, S("Try /copy, or /copy code for the last code block."));
+    } else {
+        copy_text(a, text, "the reply");
+    }
+}
+
+/* Paste what's on the clipboard into the input, as a paste. */
+static void paste_clipboard(app *a) {
+    buf text = {0};
+    if (clipboard_paste(&text) && text.len) {
+        input_event ev = {.kind = INPUT_PASTE, .text = buf_str(&text)};
+        editor_handle(&a->ed, &ev);
+    }
+    buf_free(&text);
+}
+
+/* Drag to select, double-click for a word, triple for a line; letting go copies it. */
+static void handle_mouse(app *a, const input_event *ev) {
+    switch (ev->mouse) {
+    case MOUSE_WHEEL_UP: a->tr.scroll += WHEEL_ROWS; break;
+    case MOUSE_WHEEL_DOWN: a->tr.scroll = MAX(0, a->tr.scroll - WHEEL_ROWS); break;
+    case MOUSE_PRESS: {
+        if (ev->button != 0) break;
+        if (ev->y >= a->content_h || !a->tr.n) { /* below the conversation */
+            transcript_select_clear(&a->tr);
+            break;
+        }
+        uint64_t now = loop_now();
+        bool again =
+            now - a->click_at < CLICK_MS && abs(ev->x - a->click_x) <= 1 && ev->y == a->click_y;
+        a->clicks = again ? a->clicks % 3 + 1 : 1;
+        a->click_at = now;
+        a->click_x = ev->x;
+        a->click_y = ev->y;
+        sel_unit unit = a->clicks == 3 ? SEL_LINE : a->clicks == 2 ? SEL_WORD : SEL_CHAR;
+        transcript_select(&a->tr, ev->x, ev->y, unit);
+        a->dragging = true;
+        break;
+    }
+    case MOUSE_MOVE: {
+        if (!a->dragging) break;
+        int y = ev->y;
+        if (y <= 0) { /* held at an edge: the conversation scrolls along */
+            a->tr.scroll += 1;
+            y = 0;
+        } else if (y >= a->content_h) {
+            a->tr.scroll = MAX(0, a->tr.scroll - 1);
+            y = a->content_h - 1;
+        }
+        transcript_select_to(&a->tr, ev->x, y);
+        break;
+    }
+    case MOUSE_RELEASE:
+        if (!a->dragging) break;
+        a->dragging = false;
+        if (transcript_selecting(&a->tr))
+            transcript_select_copy(&a->tr);
+        else
+            transcript_select_clear(&a->tr);
+        break;
+    }
+}
 
 /* Auto mode: edits and commands run without asking. Turning it on answers a pending prompt. */
 static void set_auto(app *a, bool on) {
@@ -610,7 +733,8 @@ static void run_command(app *a, const command *cmd, str name, str args) {
         notef(a, ENTRY_NOTE, "There's no /%.*s. Type / to see the commands.", (int)name.n, name.p);
         return;
     }
-    bool needs_quiet = cmd->id != CMD_HELP && cmd->id != CMD_AUTO && cmd->id != CMD_QUIT;
+    bool needs_quiet =
+        cmd->id != CMD_HELP && cmd->id != CMD_AUTO && cmd->id != CMD_COPY && cmd->id != CMD_QUIT;
     if (needs_quiet && busy(a)) {
         note(a, ENTRY_NOTE, S("dsk is still working. Press esc to stop it first."));
         return;
@@ -642,6 +766,7 @@ static void run_command(app *a, const command *cmd, str name, str args) {
             open_menu(a, MENU_MODEL);
         break;
     case CMD_AUTO: set_auto(a, !a->auto_mode); break;
+    case CMD_COPY: copy_reply(a, arg); break;
     case CMD_QUIT: loop_stop(a->loop); break;
     }
 }
@@ -788,6 +913,13 @@ static void draw_status(app *a, int y) {
     }
 
     char right[96];
+    if (a->toast_at && now < a->toast_at + TOAST_MS) { /* "Copied", fading out at the end */
+        double fade = anim_progress(now, a->toast_at + TOAST_MS - 400, 400);
+        str t = str_from(a->toast);
+        uint32_t c = color_mix(THEME_ACCENT_HI, THEME_FAINT, ease_out_cubic(fade));
+        screen_text(s, s->cols - MARGIN - utf8_width(t), y, t, STYLE_FG(c), s->cols);
+        return;
+    }
     if (a->tr.ask.active) {
         snprintf(right, sizeof(right), "↑↓ choose   ⏎ confirm   ⇧⇥ auto   esc no");
     } else if (a->menu_kind != MENU_NONE) {
@@ -886,6 +1018,9 @@ static void render(app *a) {
         if (!splash_gone(a, now)) draw_splash(a, content, now);
         /* the pings travel only through the open water above the conversation */
         int open = a->tr.n ? transcript_draw(&a->tr, s, content, now) - 1 : content;
+        a->content_h = content;
+        str copied;
+        if (transcript_copied(&a->tr, &copied)) copy_text(a, copied, NULL);
         if (a->cfg->motion) {
             pulse_update(&a->pulse, now, busy(a), input_y);
             /* pings come from the whale while it's there, then from where you type */
@@ -1050,10 +1185,22 @@ static void handle_event(app *a, const input_event *ev) {
         handle_debug_key(a, ev);
         return;
     }
-    if (ev->kind == INPUT_MOUSE) { /* the wheel scrolls the conversation; clicks do nothing */
-        if (ev->mouse == MOUSE_WHEEL_UP) a->tr.scroll += WHEEL_ROWS;
-        if (ev->mouse == MOUSE_WHEEL_DOWN) a->tr.scroll = MAX(0, a->tr.scroll - WHEEL_ROWS);
+    if (ev->kind == INPUT_MOUSE) {
+        handle_mouse(a, ev);
         return;
+    }
+    if (ev->kind == INPUT_KEY && transcript_selecting(&a->tr)) {
+        bool copy =
+            ev->key == KEY_CHAR && ev->cp == 'c' &&
+            (ev->mods == MOD_SUPER || ev->mods == MOD_CTRL || ev->mods == (MOD_CTRL | MOD_SHIFT));
+        if (copy) { /* habit: copy it (again) */
+            transcript_select_copy(&a->tr);
+            return;
+        }
+        if (ev->key == KEY_ESCAPE) {
+            transcript_select_clear(&a->tr);
+            return;
+        }
     }
     if (ev->kind == INPUT_KEY && ev->key == KEY_TAB && ev->mods == MOD_SHIFT) {
         set_auto(a, !a->auto_mode);
@@ -1079,6 +1226,7 @@ static void handle_event(app *a, const input_event *ev) {
             editor_delete(&a->ed);
             return;
         case 'l': screen_invalidate(&a->scr); return;
+        case 'v': paste_clipboard(a); return;
         case 'z':
             term_suspend();
             screen_invalidate(&a->scr);

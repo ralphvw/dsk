@@ -36,6 +36,8 @@ void transcript_free(transcript *t) {
     free(t->entries);
     free(t->rows);
     arena_free(&t->frame);
+    buf_free(&t->sel.text);
+    screen_free(&t->scratch);
 }
 
 entry *transcript_add(transcript *t, entry_kind kind, str text, uint64_t now) {
@@ -55,6 +57,7 @@ void transcript_clear(transcript *t) {
         transcript_drop_last(t);
     t->scroll = 0;
     t->ask.active = false;
+    t->sel.on = false;
 }
 
 void entry_set_detail(entry *e, tool_show show, str text, const char *lang) {
@@ -280,7 +283,7 @@ static void draw_tool(transcript *t, screen *s, const row *r, int y, uint64_t no
     case TOOL_DECLINED: dot = THEME_HAIRLINE; break;
     }
     int max_x = s->cols - UI_MARGIN;
-    screen_put(s, UI_MARGIN, y, S("●"), 1, STYLE_FG(dot));
+    screen_put(s, UI_MARGIN, y, S("●"), 1, (style){dot, COLOR_DEFAULT, ATTR_NOCOPY});
     bool dim = e->tstate == TOOL_DECLINED;
     style verb = {dim ? THEME_TERTIARY : THEME_TEXT, COLOR_DEFAULT, ATTR_BOLD};
     int x = screen_text(s, r->x, y, str_from(e->verb), verb, max_x);
@@ -302,15 +305,181 @@ static void draw_tool(transcript *t, screen *s, const row *r, int y, uint64_t no
 
 static void draw_choice(const transcript *t, screen *s, const row *r, int y) {
     bool on = t->ask.choice == r->choice;
-    if (on) screen_put(s, r->x, y, S("›"), 1, (style){THEME_ACCENT, COLOR_DEFAULT, ATTR_BOLD});
+    if (on)
+        screen_put(s, r->x, y, S("›"), 1,
+                   (style){THEME_ACCENT, COLOR_DEFAULT, ATTR_BOLD | ATTR_NOCOPY});
     style st = on ? STYLE_FG(THEME_TEXT) : STYLE_FG(THEME_SECONDARY);
     text_fitted(s, r->x + 2, y, r->text, st, s->cols - UI_MARGIN);
+}
+
+static void draw_row(transcript *t, screen *s, const row *r, int y, uint64_t now) {
+    if (r->mark.n) {
+        style mark = r->mark_st;
+        mark.attr |= ATTR_NOCOPY;
+        screen_text(s, UI_MARGIN, y, r->mark, mark, r->x);
+    }
+    int end = r->x, max_x = s->cols - UI_MARGIN;
+    switch (r->kind) {
+    case LINE_SHIMMER: draw_shimmer(s, r, y, now); break;
+    case LINE_RICH: end = rdoc_draw_line(r->doc, r->line, s, r->x, y, max_x); break;
+    case LINE_TOOL: draw_tool(t, s, r, y, now); break;
+    case LINE_CHOICE: draw_choice(t, s, r, y); break;
+    case LINE_TEXT: end = screen_text(s, r->x, y, r->text, r->st, max_x); break;
+    }
+    if (r->cursor)
+        screen_put(s, end, y, S("▍"), 1, (style){THEME_ACCENT, COLOR_DEFAULT, ATTR_NOCOPY});
+}
+
+/* ---- selection ------------------------------------------------------------- */
+
+static int row_at(const transcript *t, int y) {
+    return CLAMP(t->first + y, 0, MAX((int)t->nrows - 1, 0));
+}
+
+void transcript_select(transcript *t, int x, int y, sel_unit unit) {
+    if (!t->nrows) return;
+    t->sel.on = true;
+    t->sel.unit = unit;
+    t->sel.anchor_row = t->sel.head_row = row_at(t, y);
+    t->sel.anchor_col = t->sel.head_col = x;
+    t->sel.width = t->width;
+    t->sel.copy = false;
+}
+
+void transcript_select_to(transcript *t, int x, int y) {
+    if (!t->sel.on) return;
+    t->sel.head_row = row_at(t, y);
+    t->sel.head_col = x;
+}
+
+void transcript_select_clear(transcript *t) {
+    t->sel.on = false;
+    t->sel.copy = false;
+}
+
+bool transcript_selecting(const transcript *t) {
+    const selection *s = &t->sel;
+    return s->on &&
+           (s->unit != SEL_CHAR || s->anchor_row != s->head_row || s->anchor_col != s->head_col);
+}
+
+void transcript_select_copy(transcript *t) {
+    if (transcript_selecting(t)) t->sel.copy = true;
+}
+
+bool transcript_copied(transcript *t, str *text) {
+    if (!t->sel.copied) return false;
+    t->sel.copied = false;
+    *text = buf_str(&t->sel.text);
+    return true;
+}
+
+/* Row i alone on the scratch screen, to read what it shows. */
+static const screen *scratch_row(transcript *t, int i, int cols, uint64_t now) {
+    if (!t->scratch.back || t->scratch.cols != cols) {
+        screen_free(&t->scratch);
+        screen_init(&t->scratch, cols, 1, true);
+    }
+    screen_clear(&t->scratch);
+    draw_row(t, &t->scratch, &t->rows[i], 0, now);
+    return &t->scratch;
+}
+
+typedef struct {
+    int r0, c0, r1, c1; /* first and last cell, both included */
+} span;
+
+static span sel_span(transcript *t, int cols, uint64_t now) {
+    const selection *s = &t->sel;
+    span p = {s->anchor_row, s->anchor_col, s->head_row, s->head_col};
+    if (p.r0 > p.r1 || (p.r0 == p.r1 && p.c0 > p.c1))
+        p = (span){s->head_row, s->head_col, s->anchor_row, s->anchor_col};
+    int last = (int)t->nrows - 1;
+    p.r0 = CLAMP(p.r0, 0, last);
+    p.r1 = CLAMP(p.r1, 0, last);
+    if (s->unit == SEL_LINE) {
+        p.c0 = 0;
+        p.c1 = cols - 1;
+    } else if (s->unit == SEL_WORD) {
+        int a, b;
+        if (screen_word_at(scratch_row(t, p.r0, cols, now), 0, p.c0, &a, &b)) p.c0 = a;
+        if (screen_word_at(scratch_row(t, p.r1, cols, now), 0, p.c1, &a, &b)) p.c1 = b;
+    }
+    return p;
+}
+
+/* Where a row's text starts, and whether it has decoration but no text at all. */
+static int text_start(const screen *s, bool *only_decor) {
+    bool decor = false;
+    for (int x = 0; x < s->cols; x++) {
+        const cell *c = &s->back[x];
+        if (c->st.attr & ATTR_NOCOPY)
+            decor = true;
+        else if (c->width && !(c->len == 1 && c->ch[0] == ' ')) {
+            *only_decor = false;
+            return x;
+        }
+    }
+    *only_decor = decor;
+    return s->cols;
+}
+
+static void copy_selection(transcript *t, int cols, uint64_t now) {
+    span p = sel_span(t, cols, now);
+    buf *out = &t->sel.text;
+    buf_clear(out);
+    bool trim_first = false;
+    for (int i = p.r0; i <= p.r1; i++) {
+        const screen *s = scratch_row(t, i, cols, now);
+        bool only_decor;
+        int start = text_start(s, &only_decor);
+        if (only_decor && p.r0 != p.r1) continue; /* a code block's label, say */
+        int x0 = i == p.r0 ? p.c0 : 0, x1 = i == p.r1 ? p.c1 : cols - 1;
+        if (i == p.r0 && x0 > start) { /* begun inside the line: its indent isn't wanted */
+            trim_first = true;
+        }
+        if (out->len) buf_putc(out, '\n');
+        for (int k = 0; i == p.r0 && k < x0; k++) /* keep columns, for a common dedent */
+            buf_putc(out, ' ');
+        screen_copy_text(s, 0, x0, x1, out);
+    }
+    if (p.r0 != p.r1) {
+        /* the first line's own indent shouldn't count against the others' */
+        size_t nl = 0;
+        while (nl < out->len && out->data[nl] != '\n')
+            nl++;
+        if (trim_first) {
+            size_t k = 0;
+            while (k < nl && out->data[k] == ' ')
+                k++;
+            buf_remove(out, 0, k);
+            buf rest = {0};
+            size_t first_len = nl - k;
+            buf_append(&rest, out->data + first_len, out->len - first_len);
+            text_dedent(&rest);
+            out->len = first_len;
+            if (rest.len) buf_append(out, rest.data, rest.len);
+            buf_free(&rest);
+        } else {
+            text_dedent(out);
+        }
+    } else {
+        text_dedent(out);
+        size_t k = 0;
+        while (k < out->len && out->data[k] == ' ')
+            k++;
+        buf_remove(out, 0, k);
+    }
+    t->sel.copy = false;
+    t->sel.copied = out->len > 0;
 }
 
 int transcript_draw(transcript *t, screen *s, int height, uint64_t now) {
     int width = s->cols - 2 * UI_MARGIN - 2;
     t->page = height;
     if (width < 8 || height < 1) return height;
+    t->width = width;
+    if (t->sel.on && t->sel.width != width) transcript_select_clear(t); /* rows moved */
     arena_reset(&t->frame);
     t->nrows = 0;
     for (size_t i = 0; i < t->n; i++) {
@@ -323,19 +492,16 @@ int transcript_draw(transcript *t, screen *s, int height, uint64_t now) {
     t->scroll = CLAMP(t->scroll, 0, MAX(0, total - height));
     int first = total - height - t->scroll; /* top visible row; negative leaves space above */
     int last = MIN(total, first + height);  /* nothing past the bottom: the input bar is the edge */
-    for (int i = MAX(first, 0); i < last; i++) {
-        const row *r = &t->rows[i];
-        int y = i - first;
-        if (r->mark.n) screen_text(s, UI_MARGIN, y, r->mark, r->mark_st, r->x);
-        int end = r->x, max_x = s->cols - UI_MARGIN;
-        switch (r->kind) {
-        case LINE_SHIMMER: draw_shimmer(s, r, y, now); break;
-        case LINE_RICH: end = rdoc_draw_line(r->doc, r->line, s, r->x, y, max_x); break;
-        case LINE_TOOL: draw_tool(t, s, r, y, now); break;
-        case LINE_CHOICE: draw_choice(t, s, r, y); break;
-        case LINE_TEXT: end = screen_text(s, r->x, y, r->text, r->st, max_x); break;
-        }
-        if (r->cursor) screen_put(s, end, y, S("▍"), 1, STYLE_FG(THEME_ACCENT));
+    t->first = first;
+    t->height = height;
+    for (int i = MAX(first, 0); i < last; i++)
+        draw_row(t, s, &t->rows[i], i - first, now);
+    if (transcript_selecting(t) && total) {
+        span p = sel_span(t, s->cols, now);
+        for (int i = MAX(p.r0, MAX(first, 0)); i <= MIN(p.r1, last - 1); i++)
+            screen_highlight(s, i - first, i == p.r0 ? p.c0 : 0, i == p.r1 ? p.c1 : s->cols - 1,
+                             THEME_SELECTION);
+        if (t->sel.copy) copy_selection(t, s->cols, now);
     }
     if (t->scroll > 0)
         screen_put(s, s->cols - UI_MARGIN - 1, height - 1, S("↓"), 1, STYLE_FG(THEME_ACCENT));

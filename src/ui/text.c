@@ -55,3 +55,34 @@ void text_wrap(str s, int width, text_line_fn fn, void *ud) {
     }
     emit(s, start, vanished ? brk_end : s.n, fn, ud);
 }
+
+void text_dedent(buf *b) {
+    int common = -1;
+    for (size_t i = 0; i < b->len;) {
+        size_t end = i;
+        while (end < b->len && b->data[end] != '\n')
+            end++;
+        size_t k = i;
+        while (k < end && b->data[k] == ' ')
+            k++;
+        if (k < end && (common < 0 || (int)(k - i) < common)) common = (int)(k - i);
+        i = end + 1;
+    }
+    buf out = {0};
+    for (size_t i = 0; i < b->len;) {
+        size_t end = i;
+        while (end < b->len && b->data[end] != '\n')
+            end++;
+        size_t skip = MIN((size_t)MAX(common, 0), end - i);
+        for (size_t k = 0; k < skip && b->data[i] == ' '; k++)
+            i++;
+        buf_append(&out, b->data + i, end - i);
+        if (end < b->len) buf_putc(&out, '\n');
+        i = end + 1;
+    }
+    while (out.len && out.data[out.len - 1] == '\n')
+        out.len--;
+    buf_clear(b);
+    buf_append(b, out.data ? out.data : "", out.len);
+    buf_free(&out);
+}

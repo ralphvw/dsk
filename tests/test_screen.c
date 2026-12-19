@@ -89,10 +89,39 @@ static void cursor_can_be_drawn(void) {
     screen_free(&s);
 }
 
+static void copies_text_without_decoration(void) {
+    screen s;
+    screen_init(&s, 12, 1, true);
+    screen_clear(&s);
+    screen_text(&s, 0, 0, S("│ "), (style){COLOR_DEFAULT, COLOR_DEFAULT, ATTR_NOCOPY}, 12);
+    screen_text(&s, 2, 0, S("int 日 x"), STYLE_DEFAULT, 12);
+    buf out = {0};
+    screen_copy_text(&s, 0, 0, 11, &out);
+    CHECK_STR(buf_str(&out), "  int 日 x"); /* the gutter as spaces, no trailing ones */
+    buf_clear(&out);
+    screen_copy_text(&s, 0, 3, 7, &out);
+    CHECK_STR(buf_str(&out), "nt 日");
+
+    int a = -1, b = -1;
+    CHECK(screen_word_at(&s, 0, 3, &a, &b) && a == 2 && b == 4);
+    CHECK(screen_word_at(&s, 0, 7, &a, &b) && a == 6 && b == 7); /* on the right half of 日 */
+    CHECK(!screen_word_at(&s, 0, 5, &a, &b));                    /* a space */
+    CHECK(!screen_word_at(&s, 0, 0, &a, &b));                    /* the gutter */
+
+    screen_highlight(&s, 0, 0, 11, RGB(1, 2, 3));
+    CHECK(s.back[0].st.bg == COLOR_DEFAULT); /* decoration keeps its own */
+    CHECK(s.back[2].st.bg == RGB(1, 2, 3));
+    CHECK(s.back[9].st.bg == RGB(1, 2, 3));   /* the x */
+    CHECK(s.back[10].st.bg == COLOR_DEFAULT); /* not past the text */
+    buf_free(&out);
+    screen_free(&s);
+}
+
 int main(void) {
     RUN(only_changes_are_written);
     RUN(wide_cells_keep_invariant);
     RUN(colors_fall_back_to_256);
     RUN(cursor_can_be_drawn);
+    RUN(copies_text_without_decoration);
     return TEST_EXIT();
 }

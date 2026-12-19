@@ -110,8 +110,62 @@ void screen_set_cursor(screen *s, int x, int y, bool visible) {
     s->cursor_visible = visible;
 }
 
-static bool style_eq(style a, style b) {
-    return a.fg == b.fg && a.bg == b.bg && a.attr == b.attr;
+static bool style_eq(style a, style b) { /* as the terminal sees them */
+    return a.fg == b.fg && a.bg == b.bg && (a.attr & ~ATTR_NOCOPY) == (b.attr & ~ATTR_NOCOPY);
+}
+
+static const cell *cell_at(const screen *s, int x, int y) {
+    return &s->back[(size_t)y * (size_t)s->cols + (size_t)x];
+}
+
+static bool is_text(const cell *c) {
+    return c->width > 0 && !(c->st.attr & ATTR_NOCOPY) && !(c->len == 1 && c->ch[0] == ' ');
+}
+
+void screen_copy_text(const screen *s, int y, int x0, int x1, buf *out) {
+    if (y < 0 || y >= s->rows) return;
+    size_t start = out->len;
+    for (int x = MAX(x0, 0); x <= MIN(x1, s->cols - 1); x++) {
+        const cell *c = cell_at(s, x, y);
+        if (c->width == 0) continue;
+        if (c->st.attr & ATTR_NOCOPY)
+            for (int k = 0; k < c->width; k++)
+                buf_putc(out, ' ');
+        else
+            buf_append(out, c->ch, c->len);
+    }
+    while (out->len > start && out->data[out->len - 1] == ' ')
+        out->len--;
+    if (out->data) out->data[out->len] = '\0';
+}
+
+bool screen_word_at(const screen *s, int y, int x, int *x0, int *x1) {
+    if (y < 0 || y >= s->rows || x < 0 || x >= s->cols) return false;
+    while (x > 0 && cell_at(s, x, y)->width == 0)
+        x--;
+    if (!is_text(cell_at(s, x, y))) return false;
+    int a = x, b = x;
+    while (a > 0 && (cell_at(s, a - 1, y)->width == 0 || is_text(cell_at(s, a - 1, y))))
+        a--;
+    while (a < x && cell_at(s, a, y)->width == 0)
+        a++;
+    while (b + 1 < s->cols && (cell_at(s, b + 1, y)->width == 0 || is_text(cell_at(s, b + 1, y))))
+        b++;
+    *x0 = a;
+    *x1 = b;
+    return true;
+}
+
+void screen_highlight(screen *s, int y, int x0, int x1, uint32_t bg) {
+    if (y < 0 || y >= s->rows) return;
+    int last = -1;
+    for (int x = 0; x < s->cols; x++)
+        if (is_text(cell_at(s, x, y))) last = x;
+    for (int x = MAX(x0, 0); x <= MIN(x1, last); x++) {
+        cell *c = &s->back[(size_t)y * (size_t)s->cols + (size_t)x];
+        if (!(c->st.attr & ATTR_NOCOPY)) c->st.bg = bg;
+        if (c->width == 2 && x + 1 < s->cols) c[1].st.bg = c->st.bg;
+    }
 }
 
 static bool cell_eq(const cell *a, const cell *b) {

@@ -88,6 +88,19 @@ typedef struct {
     int choice;     /* LINE_CHOICE */
 } row;
 
+/* Text selected with the mouse, by laid-out row and screen column. */
+typedef enum { SEL_CHAR, SEL_WORD, SEL_LINE } sel_unit;
+
+typedef struct {
+    bool on;
+    sel_unit unit; /* what a double or triple click grows it to */
+    int anchor_row, anchor_col, head_row, head_col;
+    int width;   /* the layout it was made in: a new one drops it */
+    bool copy;   /* wanted as text at the next draw */
+    bool copied; /* `text` holds it */
+    buf text;
+} selection;
+
 typedef struct {
     entry *entries;
     size_t n, cap;
@@ -99,6 +112,10 @@ typedef struct {
     ask_prompt ask;
     bool motion; /* animate the working dot */
     arena frame;
+    selection sel;
+    int first, height; /* the top row shown, and how many, at the last draw */
+    int width;
+    screen scratch; /* one row drawn on its own, to read its text */
 } transcript;
 
 void transcript_init(transcript *t);
@@ -114,6 +131,18 @@ void entry_set_detail(entry *e, tool_show show, str text, const char *lang);
 
 /* Draw rows [0, height) of the screen. Returns the first row it used (height if none). */
 int transcript_draw(transcript *t, screen *s, int height, uint64_t now);
+/* Select from the cell at (x, y), in rows drawn by the last transcript_draw. */
+void transcript_select(transcript *t, int x, int y, sel_unit unit);
+/* Move the selection's loose end to (x, y). */
+void transcript_select_to(transcript *t, int x, int y);
+void transcript_select_clear(transcript *t);
+/* Something is selected: more than an empty click. */
+bool transcript_selecting(const transcript *t);
+/* Ask for the selection as text. transcript_copied() has it after the next draw. */
+void transcript_select_copy(transcript *t);
+/* The text asked for, once; valid until the next transcript_select_copy(). */
+bool transcript_copied(transcript *t, str *text);
+
 /* Something in it is fading in and wants smooth frames. */
 bool transcript_fading(const transcript *t, uint64_t now);
 

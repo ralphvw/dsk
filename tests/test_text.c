@@ -46,10 +46,28 @@ static void counts_columns_not_bytes(void) {
     CHECK_WRAP("日本語", 4, "日本|語");
 }
 
+static const char *dedent(const char *s) {
+    static char out[256];
+    buf b = {0};
+    buf_puts(&b, s);
+    text_dedent(&b);
+    snprintf(out, sizeof(out), "%.*s", (int)b.len, b.data ? b.data : "");
+    buf_free(&b);
+    return out;
+}
+
+static void dedents(void) {
+    CHECK_STR(str_from(dedent("    if x:\n        y()\n\n    z\n\n")), "if x:\n    y()\n\nz");
+    CHECK_STR(str_from(dedent("a\n  b")), "a\n  b");
+    CHECK_STR(str_from(dedent("   ")), "   ");
+    CHECK_STR(str_from(dedent("")), "");
+}
+
 int main(void) {
     RUN(wraps_at_spaces);
     RUN(splits_long_words);
     RUN(respects_newlines);
     RUN(counts_columns_not_bytes);
+    RUN(dedents);
     return TEST_EXIT();
 }

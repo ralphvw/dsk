@@ -11,6 +11,7 @@ typedef enum {
     CMD_COMPACT,
     CMD_MODEL,
     CMD_AUTO,
+    CMD_COPY,
     CMD_QUIT,
 } cmd_id;
 

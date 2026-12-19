@@ -78,6 +78,7 @@ lib_src = core_src + files(
   'src/tools/diff.c',
   'src/tools/fs.c',
   'src/tools/tool.c',
+  'src/term/clipboard.c',
   'src/term/input.c',
   'src/term/term.c',
   'src/ui/anim.c',

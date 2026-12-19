@@ -189,9 +189,9 @@ static void parses_commands(void) {
     CHECK(!command_parse(S("what does /help do"), &cmd, &name, &args));
 
     const command *found[8];
-    CHECK_EQ(commands_matching(S(""), found, 8), 7);
-    CHECK_EQ(commands_matching(S("c"), found, 8), 2); /* compact, and clear for new */
-    CHECK(found[0]->id == CMD_NEW && found[1]->id == CMD_COMPACT);
+    CHECK_EQ(commands_matching(S(""), found, 8), 8);
+    CHECK_EQ(commands_matching(S("c"), found, 8), 3); /* compact, copy, and clear for new */
+    CHECK(found[0]->id == CMD_NEW && found[1]->id == CMD_COMPACT && found[2]->id == CMD_COPY);
     CHECK_EQ(commands_matching(S("mo"), found, 8), 1);
     CHECK_EQ(commands_matching(S("zz"), found, 8), 0);
 }
