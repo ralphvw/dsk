@@ -58,8 +58,7 @@ typedef enum { LEAF_NONE, LEAF_PARA, LEAF_HEADING, LEAF_CODE, LEAF_CELL } leaf_k
 /* Inline text collected for one leaf block, with styles by byte range. */
 typedef struct {
     buf text;
-    rspan *spans;
-    size_t nspans, cap;
+    rspan_vec spans;
 } runs;
 
 typedef struct {
@@ -68,9 +67,10 @@ typedef struct {
     bool header;
 } tcell;
 
+VEC_DECLARE(tcell_vec, tcell);
+
 typedef struct {
-    tcell *cells;
-    size_t ncells, cap;
+    tcell_vec cells;
     unsigned cols;
     size_t row_start; /* first cell of the row being read */
 } table;
@@ -103,15 +103,14 @@ static void runs_add(runs *r, str text, style st) {
     if (!text.n) return;
     uint32_t off = (uint32_t)r->text.len;
     buf_append_str(&r->text, text);
-    if (r->nspans) {
-        rspan *last = &r->spans[r->nspans - 1];
+    if (r->spans.n) {
+        rspan *last = &r->spans.items[r->spans.n - 1];
         if (last->st.fg == st.fg && last->st.bg == st.bg && last->st.attr == st.attr) {
             last->len += (uint32_t)text.n;
             return;
         }
     }
-    ARRAY_GROW(r->spans, r->cap, r->nspans + 1);
-    r->spans[r->nspans++] = (rspan){off, (uint32_t)text.n, st};
+    rspan_vec_push(&r->spans, (rspan){off, (uint32_t)text.n, st});
 }
 
 /*
@@ -121,45 +120,43 @@ static void runs_add(runs *r, str text, style st) {
  */
 static void runs_snap(runs *r) {
     str t = buf_str(&r->text);
-    rspan *out = NULL;
-    size_t n = 0, cap = 0, si = 0;
+    rspan_vec out = {0};
+    size_t si = 0;
     for (size_t a = 0; a < t.n;) {
         int w;
         size_t k = utf8_grapheme(t, a, &w);
-        while (si + 1 < r->nspans && r->spans[si].off + r->spans[si].len <= a)
+        while (si + 1 < r->spans.n && r->spans.items[si].off + r->spans.items[si].len <= a)
             si++;
-        style st = r->spans[si].st;
-        if (n && out[n - 1].st.fg == st.fg && out[n - 1].st.bg == st.bg &&
-            out[n - 1].st.attr == st.attr) {
-            out[n - 1].len += (uint32_t)k;
+        style st = r->spans.items[si].st;
+        if (out.n && out.items[out.n - 1].st.fg == st.fg && out.items[out.n - 1].st.bg == st.bg &&
+            out.items[out.n - 1].st.attr == st.attr) {
+            out.items[out.n - 1].len += (uint32_t)k;
         } else {
-            ARRAY_GROW(out, cap, n + 1);
-            out[n++] = (rspan){(uint32_t)a, (uint32_t)k, st};
+            rspan_vec_push(&out, (rspan){(uint32_t)a, (uint32_t)k, st});
         }
         a += k;
     }
-    free(r->spans);
+    rspan_vec_free(&r->spans);
     r->spans = out;
-    r->nspans = n;
-    r->cap = cap;
 }
 
 static void runs_clear(runs *r) {
     buf_clear(&r->text);
-    r->nspans = 0;
+    r->spans.n = 0;
 }
 
 static void runs_free(runs *r) {
     buf_free(&r->text);
-    free(r->spans);
+    rspan_vec_free(&r->spans);
     memset(r, 0, sizeof(*r));
 }
 
 /* Copy the styled bytes [lo, hi) of `r` onto the current output line. */
 static void emit_slice(rdoc *out, const runs *r, size_t lo, size_t hi) {
-    for (size_t i = 0; i < r->nspans; i++) {
-        size_t a = MAX(lo, r->spans[i].off), b = MIN(hi, (size_t)r->spans[i].off + r->spans[i].len);
-        if (a < b) rdoc_add(out, str_make(r->text.data + a, b - a), r->spans[i].st);
+    for (size_t i = 0; i < r->spans.n; i++) {
+        const rspan *sp = &r->spans.items[i];
+        size_t a = MAX(lo, sp->off), b = MIN(hi, (size_t)sp->off + sp->len);
+        if (a < b) rdoc_add(out, str_make(r->text.data + a, b - a), sp->st);
     }
 }
 
@@ -258,7 +255,7 @@ static void blank_line(md *m) {
 }
 
 static void gap(md *m) {
-    if (m->need_gap && m->out->nlines) blank_line(m);
+    if (m->need_gap && m->out->lines.n) blank_line(m);
     m->need_gap = false;
 }
 
@@ -292,8 +289,8 @@ static style text_style(const md *m) {
         st.fg = THEME_SECONDARY;
         st.attr |= ATTR_ITALIC;
     }
-    if (m->leaf == LEAF_CELL && m->tbl.ncells > m->tbl.row_start &&
-        m->tbl.cells[m->tbl.ncells - 1].header)
+    if (m->leaf == LEAF_CELL && m->tbl.cells.n > m->tbl.row_start &&
+        m->tbl.cells.items[m->tbl.cells.n - 1].header)
         st.attr |= ATTR_BOLD;
     if (m->strong) st.attr |= ATTR_BOLD;
     if (m->em) st.attr |= ATTR_ITALIC;
@@ -467,48 +464,44 @@ static void close_implicit(md *m) {
 /* ---- tables ---------------------------------------------------------------- */
 
 static void table_free(table *t) {
-    for (size_t i = 0; i < t->ncells; i++)
-        runs_free(&t->cells[i].content);
-    free(t->cells);
+    for (size_t i = 0; i < t->cells.n; i++)
+        runs_free(&t->cells.items[i].content);
+    tcell_vec_free(&t->cells);
     memset(t, 0, sizeof(*t));
 }
 
 typedef struct {
-    size_t *starts, *ends; /* byte ranges of each wrapped line */
-    size_t n, cap;
-} line_ranges;
+    size_t start, end; /* byte range of one wrapped line */
+} line_range;
+
+VEC_DECLARE(range_vec, line_range);
 
 static void collect_range(str line, void *ud) {
     void **ctx = ud;
-    line_ranges *lr = ctx[0];
+    range_vec *lines = ctx[0];
     const char *base = ctx[1];
-    if (lr->n == lr->cap) {
-        lr->cap = lr->cap ? lr->cap * 2 : 4;
-        lr->starts = xrealloc(lr->starts, lr->cap * sizeof(size_t));
-        lr->ends = xrealloc(lr->ends, lr->cap * sizeof(size_t));
-    }
-    lr->starts[lr->n] = (size_t)(line.p - base);
-    lr->ends[lr->n] = lr->starts[lr->n] + line.n;
-    lr->n++;
+    size_t start = (size_t)(line.p - base);
+    range_vec_push(lines, (line_range){start, start + line.n});
 }
 
 /* Narrow screens: each row as "Header: value" lines, rows apart. */
 static void flush_table_stacked(md *m) {
     table *t = &m->tbl;
     unsigned cols = t->cols;
-    bool header = t->cells[0].header;
+    bool header = t->cells.items[0].header;
     size_t first_row = header ? 1 : 0;
-    for (size_t idx = first_row * cols; idx < t->ncells; idx++) {
+    for (size_t idx = first_row * cols; idx < t->cells.n; idx++) {
         unsigned c = (unsigned)(idx % cols);
         if (c == 0 && idx > first_row * cols) blank_line(m);
         if (header) {
-            runs_add(&m->inl, buf_str(&t->cells[c].content.text),
+            runs_add(&m->inl, buf_str(&t->cells.items[c].content.text),
                      (style){THEME_TERTIARY, COLOR_DEFAULT, 0});
             runs_add(&m->inl, S(": "), STYLE_FG(THEME_TERTIARY));
         }
-        const runs *r = &t->cells[idx].content;
-        for (size_t i = 0; i < r->nspans; i++)
-            runs_add(&m->inl, rdoc_span_text_raw(r->text.data, r->spans[i]), r->spans[i].st);
+        const runs *r = &t->cells.items[idx].content;
+        for (size_t i = 0; i < r->spans.n; i++)
+            runs_add(&m->inl, rdoc_span_text_raw(r->text.data, r->spans.items[i]),
+                     r->spans.items[i].st);
         runs_snap(&m->inl);
         wrap_state w = {m, c == 0 && idx == first_row * cols};
         text_wrap(buf_str(&m->inl.text), content_width(m), emit_wrapped_line, &w);
@@ -519,15 +512,15 @@ static void flush_table_stacked(md *m) {
 static void flush_table(md *m) {
     table *t = &m->tbl;
     unsigned cols = t->cols;
-    if (!cols || !t->ncells) return;
-    size_t rows = (t->ncells + cols - 1) / cols;
+    if (!cols || !t->cells.n) return;
+    size_t rows = (t->cells.n + cols - 1) / cols;
     gap(m);
 
-    for (size_t i = 0; i < t->ncells; i++)
-        runs_snap(&t->cells[i].content);
+    for (size_t i = 0; i < t->cells.n; i++)
+        runs_snap(&t->cells.items[i].content);
     int *width = xcalloc(cols, sizeof(int));
-    for (size_t i = 0; i < t->ncells; i++) {
-        str s = buf_str(&t->cells[i].content.text);
+    for (size_t i = 0; i < t->cells.n; i++) {
+        str s = buf_str(&t->cells.items[i].content.text);
         width[i % cols] = MAX(width[i % cols], MAX(utf8_width(s), 1));
     }
     int avail = content_width(m) - 2 * ((int)cols - 1);
@@ -554,13 +547,13 @@ static void flush_table(md *m) {
     }
 
     for (size_t row = 0; row < rows; row++) {
-        line_ranges *lines = xcalloc(cols, sizeof(line_ranges));
+        range_vec *lines = xcalloc(cols, sizeof(range_vec));
         size_t height = 1;
         for (unsigned c = 0; c < cols; c++) {
             size_t idx = row * cols + c;
-            if (idx >= t->ncells || !t->cells[idx].content.text.len) continue;
-            void *ctx[2] = {&lines[c], t->cells[idx].content.text.data};
-            text_wrap(buf_str(&t->cells[idx].content.text), width[c], collect_range, ctx);
+            if (idx >= t->cells.n || !t->cells.items[idx].content.text.len) continue;
+            void *ctx[2] = {&lines[c], t->cells.items[idx].content.text.data};
+            text_wrap(buf_str(&t->cells.items[idx].content.text), width[c], collect_range, ctx);
             height = MAX(height, lines[c].n);
         }
         for (size_t l = 0; l < height; l++) {
@@ -568,12 +561,12 @@ static void flush_table(md *m) {
             for (unsigned c = 0; c < cols; c++) {
                 size_t idx = row * cols + c;
                 if (c) pad(m->out, 2);
-                if (idx >= t->ncells || l >= lines[c].n) {
+                if (idx >= t->cells.n || l >= lines[c].n) {
                     if (c + 1 < cols) pad(m->out, width[c]);
                     continue;
                 }
-                const tcell *ce = &t->cells[idx];
-                size_t lo = lines[c].starts[l], hi = lines[c].ends[l];
+                const tcell *ce = &t->cells.items[idx];
+                size_t lo = lines[c].items[l].start, hi = lines[c].items[l].end;
                 int w = utf8_width(str_make(ce->content.text.data + lo, hi - lo));
                 int space = MAX(width[c] - w, 0);
                 int left = ce->align == MD_ALIGN_RIGHT    ? space
@@ -584,7 +577,7 @@ static void flush_table(md *m) {
                 if (c + 1 < cols) pad(m->out, space - left);
             }
         }
-        if (row == 0 && t->cells[0].header) { /* hairline under the header */
+        if (row == 0 && t->cells.items[0].header) { /* hairline under the header */
             begin_line(m, false);
             for (unsigned c = 0; c < cols; c++) {
                 if (c) pad(m->out, 2);
@@ -592,10 +585,8 @@ static void flush_table(md *m) {
                     rdoc_add(m->out, S("─"), STYLE_FG(THEME_HAIRLINE));
             }
         }
-        for (unsigned c = 0; c < cols; c++) {
-            free(lines[c].starts);
-            free(lines[c].ends);
-        }
+        for (unsigned c = 0; c < cols; c++)
+            range_vec_free(&lines[c]);
         free(lines);
     }
     free(width);
@@ -725,12 +716,10 @@ static int enter_block(MD_BLOCKTYPE type, void *detail, void *ud) {
         m->tbl.cols = ((MD_BLOCK_TABLE_DETAIL *)detail)->col_count;
         m->in_table = true;
         break;
-    case MD_BLOCK_TR: m->tbl.row_start = m->tbl.ncells; break;
+    case MD_BLOCK_TR: m->tbl.row_start = m->tbl.cells.n; break;
     case MD_BLOCK_TH:
     case MD_BLOCK_TD: {
-        ARRAY_GROW(m->tbl.cells, m->tbl.cap, m->tbl.ncells + 1);
-        tcell *c = &m->tbl.cells[m->tbl.ncells++];
-        memset(c, 0, sizeof(*c));
+        tcell *c = tcell_vec_add(&m->tbl.cells);
         c->align = ((MD_BLOCK_TD_DETAIL *)detail)->align;
         c->header = type == MD_BLOCK_TH;
         m->leaf = LEAF_CELL;
@@ -764,17 +753,15 @@ static int leave_block(MD_BLOCKTYPE type, void *detail, void *ud) {
     case MD_BLOCK_HTML: end_leaf(m); break;
     case MD_BLOCK_TH:
     case MD_BLOCK_TD: {
-        tcell *c = &m->tbl.cells[m->tbl.ncells - 1];
+        tcell *c = &m->tbl.cells.items[m->tbl.cells.n - 1];
         c->content = m->inl; /* hand the collected runs to the cell */
         memset(&m->inl, 0, sizeof(m->inl));
         m->leaf = LEAF_NONE;
         break;
     }
     case MD_BLOCK_TR: /* pad short rows so the grid stays rectangular */
-        while (m->tbl.cols && m->tbl.ncells - m->tbl.row_start < m->tbl.cols) {
-            ARRAY_GROW(m->tbl.cells, m->tbl.cap, m->tbl.ncells + 1);
-            memset(&m->tbl.cells[m->tbl.ncells++], 0, sizeof(tcell));
-        }
+        while (m->tbl.cols && m->tbl.cells.n - m->tbl.row_start < m->tbl.cols)
+            tcell_vec_add(&m->tbl.cells);
         break;
     case MD_BLOCK_TABLE:
         flush_table(m);

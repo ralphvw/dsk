@@ -1,6 +1,7 @@
 #ifndef DSK_LLM_DEEPSEEK_H
 #define DSK_LLM_DEEPSEEK_H
 
+#include "core/vec.h"
 #include "llm/llm.h"
 #include "net/sse.h"
 
@@ -20,6 +21,8 @@ typedef struct {
     bool announced;
 } ds_call_acc;
 
+VEC_DECLARE(ds_call_vec, ds_call_acc);
+
 /*
  * Turns a chat-completion event stream into llm_events and assembles the
  * final assistant message. Pure: feed it bytes, get callbacks.
@@ -29,8 +32,7 @@ typedef struct {
     llm_event_fn fn;
     void *ud;
     buf content, reasoning;
-    ds_call_acc *calls;
-    size_t ncalls, capcalls;
+    ds_call_vec calls;
     llm_usage usage;
     bool have_usage;
     char finish_reason[40];

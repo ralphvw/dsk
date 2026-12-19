@@ -1,7 +1,11 @@
 #include "core/arena.h"
 #include "core/buf.h"
+#include "core/str.h"
 #include "core/utf8.h"
+#include "core/vec.h"
 #include "test.h"
+
+VEC_DECLARE(int_vec, int);
 
 static void arena_basics(void) {
     arena a;
@@ -39,6 +43,37 @@ static void buf_ops(void) {
     CHECK_STR(buf_str(&b), "deep seek");
     CHECK_EQ(b.data[b.len], '\0');
     buf_free(&b);
+}
+
+static void vec_ops(void) {
+    int_vec v = {0};
+    for (int i = 0; i < 100; i++)
+        int_vec_push(&v, i);
+    CHECK_EQ(v.n, 100);
+    CHECK_EQ(v.items[0], 0);
+    CHECK_EQ(v.items[99], 99);
+    int *slot = int_vec_add(&v);
+    CHECK_EQ(*slot, 0);
+    CHECK_EQ(v.n, 101);
+    int_vec_clear(&v);
+    CHECK_EQ(v.n, 0);
+    int_vec_free(&v);
+    CHECK(v.items == NULL);
+    CHECK_EQ(v.n, 0);
+}
+
+static void str_search(void) {
+    CHECK(str_starts_with(S("deepseek"), S("deep")));
+    CHECK(!str_starts_with(S("deep"), S("deepseek")));
+    CHECK(str_starts_at(S("a diff "), 2, S("diff")));
+    CHECK(!str_starts_at(S("diff"), 5, S("diff")));
+    str hay = S("hello world");
+    const char *hit = str_find(hay, S("wor"));
+    CHECK(hit == hay.p + 6);
+    CHECK_EQ(str_find(hay, S("world")), hay.p + 6);
+    CHECK(str_find(hay, S("")) == NULL);
+    CHECK(str_find(hay, S("hello world!")) == NULL);
+    CHECK(str_find(hay, S("xyz")) == NULL);
 }
 
 static void utf8_widths(void) {
@@ -79,6 +114,8 @@ static void utf8_invalid(void) {
 int main(void) {
     RUN(arena_basics);
     RUN(buf_ops);
+    RUN(vec_ops);
+    RUN(str_search);
     RUN(utf8_widths);
     RUN(utf8_clusters);
     RUN(utf8_invalid);

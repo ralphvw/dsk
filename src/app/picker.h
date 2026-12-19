@@ -1,6 +1,7 @@
 #ifndef DSK_APP_PICKER_H
 #define DSK_APP_PICKER_H
 
+#include "core/vec.h"
 #include "ui/screen.h"
 
 /*
@@ -15,9 +16,10 @@ typedef struct {
     char key[64];   /* what choosing it means to the caller */
 } pick_item;
 
+VEC_DECLARE(pick_vec, pick_item);
+
 typedef struct {
-    pick_item *items;
-    size_t n, cap;
+    pick_vec items;
     int choice;
     int top; /* first item shown, when there are more than fit */
     char title[64];

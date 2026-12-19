@@ -19,7 +19,7 @@ const command *commands(size_t *n) {
 }
 
 static bool starts(const char *name, str prefix) {
-    return name && strlen(name) >= prefix.n && !memcmp(name, prefix.p, prefix.n);
+    return name && str_starts_with(str_from(name), prefix);
 }
 
 size_t commands_matching(str prefix, const command **out, size_t max) {

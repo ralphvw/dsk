@@ -1,5 +1,7 @@
 #include "render/highlight.h"
 
+#include "core/vec.h"
+
 #include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
@@ -127,9 +129,9 @@ static bool is_console(str lang) {
            str_eq(lang, S("terminal")) || str_eq(lang, S("sh-session"));
 }
 
-static bool has_prefix(str s, size_t i, const char *p) {
-    size_t n = strlen(p);
-    return i + n <= s.n && memcmp(s.p + i, p, n) == 0;
+/* Whether `s` at byte offset `i` starts with the non-empty C string `tok`. */
+static bool starts(str s, size_t i, const char *tok) {
+    return tok && *tok && str_starts_at(s, i, str_from(tok));
 }
 
 /* Where the first line with something on it starts. */
@@ -145,37 +147,28 @@ static size_t first_content_line(str s) {
 /* Untagged code that opens like a patch: git, diff -u, svn, or a bare hunk. */
 static bool looks_like_diff(str s) {
     size_t i = first_content_line(s);
-    return has_prefix(s, i, "diff --git ") || has_prefix(s, i, "--- ") ||
-           has_prefix(s, i, "Index: ") || has_prefix(s, i, "@@ -");
+    return starts(s, i, "diff --git ") || starts(s, i, "--- ") || starts(s, i, "Index: ") ||
+           starts(s, i, "@@ -");
 }
 
 static bool starts_with_prompt(str s, size_t i) {
-    return has_prefix(s, i, "$ ") || has_prefix(s, i, "% ");
+    return starts(s, i, "$ ") || starts(s, i, "% ");
 }
 
 bool highlight_known(str lang) {
     return is_diff(lang) || is_console(lang) || find_lang(lang) != NULL;
 }
 
-typedef struct {
-    hl_run *runs;
-    size_t n, cap;
-} run_list;
+VEC_DECLARE(run_vec, hl_run);
 
-static void push(run_list *l, size_t off, size_t len, hl_kind kind) {
+static void push(run_vec *l, size_t off, size_t len, hl_kind kind) {
     if (!len) return;
-    if (l->n && l->runs[l->n - 1].kind == kind &&
-        l->runs[l->n - 1].off + l->runs[l->n - 1].len == off) {
-        l->runs[l->n - 1].len += (uint32_t)len;
+    if (l->n && l->items[l->n - 1].kind == kind &&
+        l->items[l->n - 1].off + l->items[l->n - 1].len == off) {
+        l->items[l->n - 1].len += (uint32_t)len;
         return;
     }
-    ARRAY_GROW(l->runs, l->cap, l->n + 1);
-    l->runs[l->n++] = (hl_run){(uint32_t)off, (uint32_t)len, kind};
-}
-
-static bool starts(str s, size_t i, const char *tok) {
-    size_t n = tok ? strlen(tok) : 0;
-    return n && i + n <= s.n && memcmp(s.p + i, tok, n) == 0;
+    run_vec_push(l, (hl_run){(uint32_t)off, (uint32_t)len, kind});
 }
 
 static size_t line_end(str s, size_t i) {
@@ -188,7 +181,7 @@ static size_t line_end(str s, size_t i) {
  * File headers run from a "diff"/"Index:" line (or the top) to the first hunk,
  * so a removed line that happens to start with "--" isn't taken for one.
  */
-static void lex_diff(str s, run_list *out) {
+static void lex_diff(str s, run_vec *out) {
     bool header = true;
     for (size_t i = 0; i < s.n;) {
         size_t e = line_end(s, i);
@@ -217,7 +210,7 @@ static bool ident_char(char c) {
     return isalnum((unsigned char)c) || c == '_';
 }
 
-static void lex(const lang_def *L, str s, run_list *out) {
+static void lex(const lang_def *L, str s, run_vec *out) {
     bool line_start = true;
     size_t i = 0;
     while (i < s.n) {
@@ -311,16 +304,16 @@ static void lex(const lang_def *L, str s, run_list *out) {
 }
 
 /* Lex `s[lo, hi)` as language L, appending runs at their offsets in `s`. */
-static void lex_range(const lang_def *L, str s, size_t lo, size_t hi, run_list *out) {
-    run_list tmp = {0};
+static void lex_range(const lang_def *L, str s, size_t lo, size_t hi, run_vec *out) {
+    run_vec tmp = {0};
     lex(L, str_sub(s, lo, hi), &tmp);
     for (size_t i = 0; i < tmp.n; i++)
-        push(out, lo + tmp.runs[i].off, tmp.runs[i].len, tmp.runs[i].kind);
-    free(tmp.runs);
+        push(out, lo + tmp.items[i].off, tmp.items[i].len, tmp.items[i].kind);
+    run_vec_free(&tmp);
 }
 
 /* "$ cmd" lines (and their backslash continuations) are commands; the rest is output. */
-static void lex_console(str s, run_list *out) {
+static void lex_console(str s, run_vec *out) {
     const lang_def *sh = find_lang(S("sh"));
     bool continued = false;
     for (size_t i = 0; i < s.n;) {
@@ -339,7 +332,7 @@ static void lex_console(str s, run_list *out) {
 }
 
 size_t highlight(str lang, str code, hl_run **runs) {
-    run_list out = {0};
+    run_vec out = {0};
     const lang_def *L = find_lang(lang);
     bool shell = L && L == find_lang(S("sh"));
     if (str_eq(lang, S("output")))
@@ -352,6 +345,6 @@ size_t highlight(str lang, str code, hl_run **runs) {
         lex(L, code, &out);
     else
         push(&out, 0, code.n, HL_PLAIN);
-    *runs = out.runs;
+    *runs = out.items;
     return out.n;
 }

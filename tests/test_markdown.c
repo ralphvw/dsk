@@ -14,7 +14,7 @@ static const char *render(const char *md, int width) {
     md_render(str_from(md), width, &doc);
     joined[0] = '\0';
     buf line = {0};
-    for (size_t i = 0; i < doc.nlines; i++) {
+    for (size_t i = 0; i < doc.lines.n; i++) {
         rdoc_line_text(&doc, i, &line);
         while (line.len && line.data[line.len - 1] == ' ')
             line.len--;
@@ -30,11 +30,11 @@ static const char *render(const char *md, int width) {
 
 /* Style of the first span whose text contains `needle`. */
 static style style_of(const char *needle) {
-    for (size_t i = 0; i < doc.nspans; i++) {
-        str t = rdoc_span_text(&doc, &doc.spans[i]);
+    for (size_t i = 0; i < doc.spans.n; i++) {
+        str t = rdoc_span_text(&doc, &doc.spans.items[i]);
         size_t n = strlen(needle);
         for (size_t j = 0; j + n <= t.n; j++)
-            if (memcmp(t.p + j, needle, n) == 0) return doc.spans[i].st;
+            if (memcmp(t.p + j, needle, n) == 0) return doc.spans.items[i].st;
     }
     return (style){0, 0, 0xFF};
 }
@@ -55,7 +55,7 @@ static void paragraphs_and_inline(void) {
     CHECK_MD("<b>raw</b>", 40, "<b>raw</b>"); /* HTML is shown, never interpreted */
     /* a cluster split by emphasis is measured as one: 👍 + skin tone in italics */
     render("aaaaaaaa👍*\xf0\x9f\x8f\xbd* x", 10);
-    for (size_t l = 0; l < doc.nlines; l++)
+    for (size_t l = 0; l < doc.lines.n; l++)
         CHECK(rdoc_line_width(&doc, l) <= 10);
 }
 
@@ -103,7 +103,7 @@ static void code_blocks(void) {
              "│ diff|│ @@ -1 +1 @@|│ +    xxxx|│       yyyy"); /* hang capped at half */
     /* deep in quotes the code area is 2 columns: a folded wide glyph still fits */
     render(">>>>```\nab🐋🐋\n```", 12);
-    for (size_t l = 0; l < doc.nlines; l++)
+    for (size_t l = 0; l < doc.lines.n; l++)
         CHECK(rdoc_line_width(&doc, l) <= 12);
     CHECK_MD("text\n\n```\ncode\n```\n\nmore", 40, "text||│ code||more");
     CHECK_MD("- item\n\n  ```\n  x\n  ```", 40, "• item||  │ x");
@@ -126,7 +126,7 @@ static void tables(void) {
              "k: alphabet|v: betamax||k: x|v: y");
     /* deep nesting keeps content on screen by dropping inner margins */
     render("> - > 1. > - deep nested text here", 10);
-    for (size_t l = 0; l < doc.nlines; l++)
+    for (size_t l = 0; l < doc.lines.n; l++)
         CHECK(rdoc_line_width(&doc, l) <= 10);
 }
 
@@ -246,7 +246,7 @@ static void survives_streaming_prefixes(void) {
     size_t n = strlen(md);
     for (size_t i = 0; i <= n; i++) {
         md_render(str_make(md, i), 30, &doc);
-        for (size_t l = 0; l < doc.nlines; l++)
+        for (size_t l = 0; l < doc.lines.n; l++)
             CHECK(rdoc_line_width(&doc, l) <= 30);
     }
 }
