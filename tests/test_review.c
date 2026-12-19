@@ -448,7 +448,7 @@ static void collects_git_diff(void) {
     buf_free(&diff);
     buf_free(&err);
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
-    (void)system(cmd);
+    CHECK(system(cmd) == 0);
 }
 
 int main(void) {
