@@ -146,7 +146,7 @@ static void lists_and_finds(void) {
     UNUSED(first);
 
     /* another folder has its own */
-    char other[PATH_MAX + 32];
+    char other[PATH_MAX + 64];
     snprintf(other, sizeof(other), "%s/elsewhere", home);
     mkdir(other, 0700);
     CHECK_EQ(session_list(other, &list), 0);
@@ -246,7 +246,7 @@ static void restores_a_conversation(void) {
 }
 
 static void rm_rf(const char *path) {
-    char cmd[600];
+    char cmd[PATH_MAX + 128];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", path);
     if (system(cmd) != 0) fprintf(stderr, "couldn't clean up %s\n", path);
 }
