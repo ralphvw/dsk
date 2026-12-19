@@ -76,6 +76,9 @@ typedef struct {
     ag_policy policy;
     const char *system_prompt; /* NULL for the built-in one */
     int max_steps;             /* model replies per turn; 0 for the default */
+    /* Tools the model may see and call; NULL means all of them. */
+    const char *const *allowed_tools;
+    size_t nallowed_tools;
 } agent_config;
 
 agent *agent_new(const agent_config *cfg, ag_event_fn fn, void *ud);

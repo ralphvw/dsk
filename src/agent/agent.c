@@ -189,6 +189,13 @@ static void skip_remaining(agent *a, const char *why) {
         push(a, result_message(current_call(a), str_from(why), S("skipped"), true));
 }
 
+static bool tool_allowed(const agent *a, str name) {
+    if (!a->cfg.allowed_tools) return true;
+    for (size_t i = 0; i < a->cfg.nallowed_tools; i++)
+        if (str_eq(name, str_from(a->cfg.allowed_tools[i]))) return true;
+    return false;
+}
+
 /* ---- the loop ----------------------------------------------------------------- */
 
 static void step(agent *a);
@@ -226,6 +233,12 @@ static void advance(agent *a) {
     }
     while (a->call < ncalls(a)) {
         const llm_tool_call *tc = current_call(a);
+        if (!tool_allowed(a, str_from(tc->name))) {
+            push(a, result_message(tc, S("That tool isn't available in this run."),
+                                   S("not allowed"), true));
+            a->call++;
+            continue;
+        }
         a->job = tool_prepare(&a->env, str_from(tc->name), str_from(tc->arguments));
         emit(a, (ag_event){.kind = AG_TOOL, .job = a->job});
         if (tool_finished(a->job)) { /* couldn't even plan it: tell the model why */
@@ -396,9 +409,10 @@ static void build_tools(agent *a) {
     size_t n;
     const tool_spec *specs = tool_specs(&n);
     a->tools = xcalloc(n, sizeof(llm_tool));
-    for (size_t i = 0; i < n; i++)
-        a->tools[i] = (llm_tool){specs[i].name, specs[i].description, specs[i].schema};
-    a->ntools = n;
+    for (size_t i = 0; i < n; i++) {
+        if (!tool_allowed(a, str_from(specs[i].name))) continue;
+        a->tools[a->ntools++] = (llm_tool){specs[i].name, specs[i].description, specs[i].schema};
+    }
 }
 
 agent *agent_new(const agent_config *cfg, ag_event_fn fn, void *ud) {

@@ -9,6 +9,7 @@ typedef enum {
     CMD_NEW,
     CMD_RESUME,
     CMD_COMPACT,
+    CMD_REVIEW,
     CMD_MODEL,
     CMD_AUTO,
     CMD_COPY,
