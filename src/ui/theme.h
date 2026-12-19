@@ -11,6 +11,8 @@
 #define THEME_TERTIARY  RGB(0x63, 0x63, 0x66)
 #define THEME_HAIRLINE  RGB(0x3A, 0x3A, 0x3C)
 #define THEME_ERROR     RGB(0xFF, 0x45, 0x3A)
+#define THEME_ADDED     RGB(0x30, 0xD1, 0x58) /* diff: new lines */
+#define THEME_REMOVED   THEME_ERROR           /* diff: removed lines */
 #define THEME_FAINT     RGB(0x1C, 0x1C, 0x1E)
 #define THEME_SELECTION RGB(0x14, 0x48, 0x7C) /* selected text: the accent, deep */
 

@@ -101,6 +101,9 @@ static void code_blocks(void) {
     CHECK_MD("```\nab cdefghijklmn\n```", 12, "│ ab cdefghi|│   jklmn"); /* early space: edge */
     CHECK_MD("```diff\n@@ -1 +1 @@\n+    xxxx yyyy\n```", 14,
              "│ diff|│ @@ -1 +1 @@|│ +    xxxx|│       yyyy"); /* hang capped at half */
+    render("```diff\n@@ -1 +1 @@\n-old line\n+new line\n```", 40);
+    CHECK_EQ(style_of("-old line").fg, THEME_REMOVED);
+    CHECK_EQ(style_of("+new line").fg, THEME_ADDED);
     /* deep in quotes the code area is 2 columns: a folded wide glyph still fits */
     render(">>>>```\nab🐋🐋\n```", 12);
     for (size_t l = 0; l < doc.lines.n; l++)
