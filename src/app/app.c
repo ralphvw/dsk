@@ -4,7 +4,9 @@
 #include "app/commands.h"
 #include "app/picker.h"
 #include "app/pulse.h"
+#include "app/review.h"
 #include "app/suggest.h"
+#include "app/tasks.h"
 #include "app/transcript.h"
 #include "core/utf8.h"
 #include "loop/loop.h"
@@ -41,6 +43,7 @@
 #define MARGIN           UI_MARGIN
 #define LIST_ROWS        8   /* the most a list above the input shows at once */
 #define SHOW_MAX         400 /* messages of a resumed conversation put back on screen */
+#define REVIEW_MAX_STEPS 40  /* read-only review may inspect several files */
 
 typedef enum { MENU_NONE, MENU_RESUME, MENU_MODEL } menu_kind;
 
@@ -50,6 +53,8 @@ typedef struct {
     input_decoder in;
     editor ed;
     suggester suggest;
+    task_manager *tasks;
+    buf pending_reviews; /* finished reviews waiting for an idle main agent */
     buf out;
     app_options opts;
     const dsk_config *cfg;
@@ -206,7 +211,7 @@ static void save(app *a) {
 
 static tool_state restored_state(const llm_message *result) {
     static const char *const REFUSED[] = {"declined", "skipped", "cancelled",
-                                          "not allowed without --yes"};
+                                          "not allowed without --yes", "not allowed"};
     if (!result) return TOOL_DECLINED;
     if (!result->is_error) return TOOL_DONE;
     for (size_t i = 0; i < ARRAY_LEN(REFUSED); i++)
@@ -322,10 +327,14 @@ static bool use_model(app *a, const char *model, buf *why) {
 
 /* ---- agent events ---------------------------------------------------------- */
 
-static void add_cost(app *a, const llm_usage *u) {
+static void add_cost_for(app *a, const char *model, const llm_usage *u) {
     a->have_usage = true;
-    double cost = llm_cost(a->model, u, time(NULL));
+    double cost = llm_cost(model, u, time(NULL));
     if (cost > 0) a->spent += cost;
+}
+
+static void add_cost(app *a, const llm_usage *u) {
+    add_cost_for(a, a->model, u);
 }
 
 static const char *question_for(const tool_plan *p) {
@@ -368,6 +377,80 @@ static void request_suggestion(app *a) {
 static void on_suggest(void *ud, const llm_usage *usage) {
     app *a = ud;
     if (usage) add_cost(a, usage);
+    request_frame(a, true);
+}
+
+static void commit_review(app *a, str text, uint64_t now) {
+    transcript_add(&a->tr, ENTRY_ASSISTANT, text, now);
+    if (a->agent && !agent_busy(a->agent) && agent_add_message(a->agent, LLM_ASSISTANT, text)) {
+        save(a);
+        request_suggestion(a); /* the review is new context for the next prompt */
+    }
+    request_frame(a, true);
+}
+
+static void queue_review(app *a, str text) {
+    if (a->pending_reviews.len) buf_puts(&a->pending_reviews, "\n\n");
+    buf_append_str(&a->pending_reviews, text);
+}
+
+/* Put a review that finished while the main agent was busy into the chat once it's idle. */
+static bool flush_pending_reviews(app *a) {
+    if (!a->pending_reviews.len || !a->agent || agent_busy(a->agent)) return false;
+    if (!agent_add_message(a->agent, LLM_ASSISTANT, buf_str(&a->pending_reviews))) return false;
+    transcript_add(&a->tr, ENTRY_ASSISTANT, buf_str(&a->pending_reviews), loop_now());
+    buf_clear(&a->pending_reviews);
+    return true;
+}
+
+static void deliver_review(app *a, buf *shown, uint64_t now) {
+    bool idle = !a->agent || !agent_busy(a->agent);
+    if (idle && !a->pending_reviews.len)
+        commit_review(a, buf_str(shown), now);
+    else
+        queue_review(a, buf_str(shown));
+}
+
+static void on_task(void *ud, const task *t, const llm_usage *usage, bool finished) {
+    app *a = ud;
+    if (usage) add_cost_for(a, t->model, usage);
+    if (finished) {
+        uint64_t now = loop_now();
+        str title = t->title.len ? buf_str(&t->title) : str_from(t->name);
+        if (t->state == TASK_DONE || (t->state == TASK_FAILED && t->output.len)) {
+            buf shown = {0};
+            if (t->state == TASK_DONE) {
+                buf_printf(&shown,
+                           "Background review finished (read-only reviewer):\n\n**%.*s**\n\n",
+                           (int)title.n, title.p);
+                if (t->output.len)
+                    buf_append_str(&shown, buf_str(&t->output));
+                else
+                    buf_puts(&shown, "The review came back empty.");
+            } else {
+                buf_printf(&shown,
+                           "Background review stopped (read-only reviewer): %.*s\n\n**%.*s** "
+                           "(incomplete)\n\n",
+                           (int)MIN(t->error.len, (size_t)300),
+                           t->error.len ? t->error.data : "unknown error", (int)title.n, title.p);
+                buf_append_str(&shown, buf_str(&t->output));
+            }
+            deliver_review(a, &shown, now);
+            buf_free(&shown);
+        } else if (t->state == TASK_FAILED) {
+            buf msg = {0};
+            buf_printf(&msg, "%.*s failed: %.*s", (int)title.n, title.p,
+                       (int)MIN(t->error.len, (size_t)400),
+                       t->error.len ? t->error.data : "unknown error");
+            transcript_add(&a->tr, ENTRY_ERROR, buf_str(&msg), now);
+            buf_free(&msg);
+        } else if (t->state == TASK_CANCELLED) {
+            buf msg = {0};
+            buf_printf(&msg, "%.*s cancelled.", (int)title.n, title.p);
+            transcript_add(&a->tr, ENTRY_NOTE, buf_str(&msg), now);
+            buf_free(&msg);
+        }
+    }
     request_frame(a, true);
 }
 
@@ -484,6 +567,13 @@ static void on_agent(const ag_event *ev, void *ud) {
         a->live = SIZE_MAX;
         break;
     }
+    case AG_QUEUED:
+        a->declined = false;
+        leave_splash(a);
+        a->tr.scroll = 0;
+        transcript_add(&a->tr, ENTRY_USER, ev->text, now);
+        save(a);
+        break;
     case AG_ERROR:
         if (e && e->live && !e->text.len && !e->reasoning.len) {
             e->kind = ENTRY_ERROR; /* the reply never came: say why in its place */
@@ -513,8 +603,9 @@ static void on_agent(const ag_event *ev, void *ud) {
         if (ev->reason == AG_END_LIMIT)
             note(a, ENTRY_NOTE,
                  S("Stopped after a long run of tool calls. Say \"go on\" to continue."));
+        bool flushed = flush_pending_reviews(a);
         save(a);
-        if (ev->reason == AG_END_ANSWERED || ev->reason == AG_END_LIMIT ||
+        if (flushed || ev->reason == AG_END_ANSWERED || ev->reason == AG_END_LIMIT ||
             ev->reason == AG_END_COMPACTED)
             request_suggestion(a);
         break;
@@ -536,7 +627,7 @@ static void show_help(app *a) {
         buf_putc(&md, '\n');
     }
     buf_puts(&md, "\n**Keys**\n\n"
-                  "- `⏎` send, `⌥⏎` new line\n"
+                  "- `⏎` send, `⌥⏎` new line; while working, ⏎ queues the message\n"
                   "- `⇥` accept the suggested prompt when the input is empty\n"
                   "- `⇧⇥` auto mode: edits and commands run without asking\n"
                   "- `esc` stop dsk, `⌃C` clear the input or quit\n"
@@ -768,6 +859,73 @@ static void choose_menu(app *a) {
     if (kind == MENU_MODEL) switch_model(a, key);
 }
 
+static void start_review(app *a, str arg) {
+    if (!a->provider) {
+        note(a, ENTRY_ERROR, S("There's no model provider for reviews."));
+        return;
+    }
+    llm_config lc = config_provider(a->provider);
+    if (!lc.api_key) {
+        notef(a, ENTRY_ERROR, "Set %s to start a review.", a->provider->key_env);
+        return;
+    }
+    char base[260];
+    if (arg.n)
+        snprintf(base, sizeof(base), "%.*s", (int)MIN(arg.n, sizeof(base) - 1), arg.p);
+    else
+        snprintf(base, sizeof(base), "main");
+
+    const llm_model *info = llm_model_find(a->model);
+    long context_window = info ? info->context : 0;
+    buf diff = {0}, err = {0};
+    if (!review_collect_diff(".", base, review_diff_limit(context_window), &diff, &err)) {
+        buf msg = {0};
+        buf_printf(&msg, "Couldn't start review: %s", err.len ? err.data : "git failed");
+        transcript_add(&a->tr, ENTRY_ERROR, buf_str(&msg), loop_now());
+        buf_free(&msg);
+        buf_free(&diff);
+        buf_free(&err);
+        return;
+    }
+    if (!diff.len) {
+        notef(a, ENTRY_NOTE, "No changes in %s...HEAD to review.", base);
+        buf_free(&diff);
+        buf_free(&err);
+        return;
+    }
+
+    buf prompt = {0}, title = {0};
+    review_build_prompt(base, buf_str(&diff), &prompt);
+    buf_printf(&title, "Review · %s...HEAD", base);
+    size_t ntools;
+    const char *const *tools = review_tools(&ntools);
+    llm_params params = config_params(a->cfg);
+    params.model = a->model;
+    task_spec spec = {
+        .name = "review",
+        .title = buf_str(&title),
+        .prompt = buf_str(&prompt),
+        .system_prompt = review_system_prompt(),
+        .cwd = ".",
+        .model = a->model,
+        .provider = a->provider,
+        .llm = lc,
+        .params = params,
+        .context_window = context_window,
+        .allowed_tools = tools,
+        .nallowed_tools = ntools,
+        .max_steps = REVIEW_MAX_STEPS,
+    };
+    if (!task_start(a->tasks, &spec))
+        note(a, ENTRY_ERROR, S("Couldn't start the review task."));
+    else
+        notef(a, ENTRY_NOTE, "Reviewing changes since %s in the background…", base);
+    buf_free(&diff);
+    buf_free(&err);
+    buf_free(&prompt);
+    buf_free(&title);
+}
+
 static void run_command(app *a, const command *cmd, str name, str args) {
     if (!cmd) {
         notef(a, ENTRY_NOTE, "There's no /%.*s. Type / to see the commands.", (int)name.n, name.p);
@@ -800,6 +958,7 @@ static void run_command(app *a, const command *cmd, str name, str args) {
             agent_compact(a->agent, args);
         }
         break;
+    case CMD_REVIEW: start_review(a, args); break;
     case CMD_MODEL:
         if (arg[0])
             switch_model(a, arg);
@@ -952,8 +1111,25 @@ static void draw_status(app *a, int y) {
     if (a->auto_mode || k < 1.0) { /* fades in to the accent, and out the same way */
         double on = a->auto_mode ? k : 1.0 - k;
         x = screen_text(s, x, y, S(" · "), dim, s->cols);
-        screen_text(s, x, y, S("auto"), STYLE_FG(color_mix(THEME_FAINT, THEME_ACCENT, on)),
-                    s->cols);
+        x = screen_text(s, x, y, S("auto"), STYLE_FG(color_mix(THEME_FAINT, THEME_ACCENT, on)),
+                        s->cols);
+    }
+    size_t bg = tasks_running(a->tasks);
+    if (bg) {
+        char label[64];
+        if (bg == 1)
+            snprintf(label, sizeof(label), " · reviewing");
+        else
+            snprintf(label, sizeof(label), " · %zu reviews", bg);
+        x = screen_text(s, x, y, str_from(label), dim, s->cols);
+    } else if (a->pending_reviews.len) {
+        x = screen_text(s, x, y, S(" · review ready"), dim, s->cols);
+    }
+    size_t queued = a->agent ? agent_queued(a->agent) : 0;
+    if (queued) {
+        char label[32];
+        snprintf(label, sizeof(label), " · %zu queued", queued);
+        screen_text(s, x, y, str_from(label), dim, s->cols);
     }
 
     char right[96];
@@ -973,9 +1149,11 @@ static void draw_status(app *a, int y) {
         snprintf(right, sizeof(right), "⇥ complete   ⏎ run");
     } else if (busy(a)) {
         snprintf(right, sizeof(right), "esc to stop");
-    } else if (a->have_usage && history_len(a) > 1) {
+    } else if (tasks_running(a->tasks)) {
+        snprintf(right, sizeof(right), "esc to cancel review");
+    } else if (a->have_usage && (history_len(a) > 1 || a->spent > 0)) {
         char tok[32];
-        fmt_tokens(agent_context(a->agent), tok, sizeof(tok));
+        fmt_tokens(a->agent ? agent_context(a->agent) : 0, tok, sizeof(tok));
         snprintf(right, sizeof(right), "%s tokens · $%.*f", tok, a->spent < 0.01 ? 4 : 2, a->spent);
     } else {
         snprintf(right, sizeof(right), "/ commands   ⏎ send");
@@ -1146,7 +1324,13 @@ static void submit(app *a) {
         buf_free(&line);
         return;
     }
-    if (busy(a)) return;
+    if (busy(a)) {
+        if (agent_queue(a->agent, text)) {
+            clear_input(a);
+            toast(a, "Queued");
+        }
+        return;
+    }
     leave_splash(a);
     suggester_clear(&a->suggest);
     uint64_t now = loop_now();
@@ -1296,7 +1480,10 @@ static void handle_event(app *a, const input_event *ev) {
     if (ev->kind == INPUT_KEY) {
         switch (ev->key) {
         case KEY_ESCAPE:
-            if (busy(a)) agent_cancel(a->agent);
+            if (busy(a))
+                agent_cancel(a->agent);
+            else if (tasks_running(a->tasks))
+                tasks_cancel_all(a->tasks);
             return;
         case KEY_PAGE_UP: a->tr.scroll += MAX(1, a->tr.page - 2); return;
         case KEY_PAGE_DOWN: a->tr.scroll = MAX(0, a->tr.scroll - MAX(1, a->tr.page - 2)); return;
@@ -1403,6 +1590,7 @@ int app_run(const app_options *opts) {
     input_init(&a.in);
     editor_init(&a.ed);
     suggester_init(&a.suggest, on_suggest, &a);
+    a.tasks = tasks_new(a.loop, on_task, &a);
     term_size sz = term_get_size();
     screen_init(&a.scr, sz.cols, sz.rows, term_get_caps()->truecolor);
     a.scr.cursor_drawn = term_get_caps()->multiplexed;
@@ -1426,6 +1614,7 @@ int app_run(const app_options *opts) {
     if (a.agent && agent_busy(a.agent)) agent_cancel(a.agent); /* keep what was said */
     save(&a);
     suggester_free(&a.suggest);
+    tasks_free(a.tasks);
     agent_free(a.agent); /* stops a running command before anything else goes */
     session_close(a.session);
     llm_close(a.client);
@@ -1437,5 +1626,6 @@ int app_run(const app_options *opts) {
     editor_free(&a.ed);
     input_free(&a.in);
     buf_free(&a.out);
+    buf_free(&a.pending_reviews);
     return 0;
 }

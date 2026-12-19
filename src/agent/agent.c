@@ -46,6 +46,7 @@ struct agent {
     size_t ntools;
 
     msg_vec msgs;
+    msg_vec queued; /* user messages waiting for the next safe point */
     state st;
     llm_stream *stream;
     loop_timer_id kick;
@@ -95,6 +96,23 @@ static void push(agent *a, llm_message m) {
 
 static void pop(agent *a) {
     llm_message_free(&a->msgs.items[--a->msgs.n]);
+}
+
+static void clear_queued(agent *a) {
+    for (size_t i = 0; i < a->queued.n; i++)
+        llm_message_free(&a->queued.items[i]);
+    a->queued.n = 0;
+}
+
+static void deliver_queued(agent *a) {
+    while (a->queued.n) {
+        llm_message m = a->queued.items[0];
+        memmove(&a->queued.items[0], &a->queued.items[1], (a->queued.n - 1) * sizeof(llm_message));
+        a->queued.n--;
+        str text = str_from(m.content);
+        push(a, m);
+        emit(a, (ag_event){.kind = AG_QUEUED, .text = text});
+    }
 }
 
 static void end_turn(agent *a, ag_end reason) {
@@ -189,6 +207,13 @@ static void skip_remaining(agent *a, const char *why) {
         push(a, result_message(current_call(a), str_from(why), S("skipped"), true));
 }
 
+static bool tool_allowed(const agent *a, str name) {
+    if (!a->cfg.allowed_tools) return true;
+    for (size_t i = 0; i < a->cfg.nallowed_tools; i++)
+        if (str_eq(name, str_from(a->cfg.allowed_tools[i]))) return true;
+    return false;
+}
+
 /* ---- the loop ----------------------------------------------------------------- */
 
 static void step(agent *a);
@@ -226,6 +251,12 @@ static void advance(agent *a) {
     }
     while (a->call < ncalls(a)) {
         const llm_tool_call *tc = current_call(a);
+        if (!tool_allowed(a, str_from(tc->name))) {
+            push(a, result_message(tc, S("That tool isn't available in this run."),
+                                   S("not allowed"), true));
+            a->call++;
+            continue;
+        }
         a->job = tool_prepare(&a->env, str_from(tc->name), str_from(tc->arguments));
         emit(a, (ag_event){.kind = AG_TOOL, .job = a->job});
         if (tool_finished(a->job)) { /* couldn't even plan it: tell the model why */
@@ -250,6 +281,7 @@ static void advance(agent *a) {
         run_job(a);
         return;
     }
+    deliver_queued(a);
     step(a);
 }
 
@@ -278,6 +310,10 @@ static void on_llm_event(const llm_event *ev, void *ud) {
         if (ev->message->ntool_calls) {
             a->asker = a->msgs.n - 1;
             a->call = 0;
+            schedule(a);
+        } else if (a->queued.n) {
+            a->steps = 0;
+            a->recovered = false;
             schedule(a);
         } else {
             end_turn(a, AG_END_ANSWERED);
@@ -396,9 +432,10 @@ static void build_tools(agent *a) {
     size_t n;
     const tool_spec *specs = tool_specs(&n);
     a->tools = xcalloc(n, sizeof(llm_tool));
-    for (size_t i = 0; i < n; i++)
-        a->tools[i] = (llm_tool){specs[i].name, specs[i].description, specs[i].schema};
-    a->ntools = n;
+    for (size_t i = 0; i < n; i++) {
+        if (!tool_allowed(a, str_from(specs[i].name))) continue;
+        a->tools[a->ntools++] = (llm_tool){specs[i].name, specs[i].description, specs[i].schema};
+    }
 }
 
 agent *agent_new(const agent_config *cfg, ag_event_fn fn, void *ud) {
@@ -433,6 +470,8 @@ void agent_free(agent *a) {
     for (size_t i = 0; i < a->msgs.n; i++)
         llm_message_free(&a->msgs.items[i]);
     msg_vec_free(&a->msgs);
+    clear_queued(a);
+    msg_vec_free(&a->queued);
     for (size_t i = 0; i < a->grants.n; i++)
         free(a->grants.items[i]);
     grants_vec_free(&a->grants);
@@ -444,6 +483,16 @@ void agent_free(agent *a) {
     free(a->model);
     free(a->cwd);
     free(a);
+}
+
+bool agent_queue(agent *a, str text) {
+    if (!a) return false;
+    msg_vec_push(&a->queued, llm_text(LLM_USER, text));
+    return true;
+}
+
+size_t agent_queued(const agent *a) {
+    return a ? a->queued.n : 0;
 }
 
 void agent_send(agent *a, str text) {
@@ -492,6 +541,7 @@ void agent_answer(agent *a, ag_answer answer) {
 }
 
 void agent_cancel(agent *a) {
+    clear_queued(a);
     switch (a->st) {
     case ST_IDLE: return;
     case ST_STREAMING:
@@ -583,6 +633,7 @@ void agent_restore(agent *a, const llm_message *msgs, size_t n, const char *summ
 
 void agent_reset(agent *a) {
     if (a->st != ST_IDLE) return;
+    clear_queued(a);
     clear_history(a);
     free(a->summary);
     a->summary = NULL;
@@ -591,6 +642,13 @@ void agent_reset(agent *a) {
         free(a->grants.items[i]);
     a->grants.n = 0;
     a->context = 0;
+}
+
+bool agent_add_message(agent *a, llm_role role, str text) {
+    if (!a || a->st != ST_IDLE) return false;
+    push(a, llm_text(role, text));
+    a->context = 0;
+    return true;
 }
 
 void agent_use(agent *a, llm_client *client, const char *model, long context_window) {

@@ -7,6 +7,7 @@ static const command COMMANDS[] = {
     {CMD_NEW, "new", "clear", NULL, "start a fresh conversation"},
     {CMD_RESUME, "resume", NULL, NULL, "pick up an earlier conversation"},
     {CMD_COMPACT, "compact", NULL, "[focus]", "summarize the conversation to free up context"},
+    {CMD_REVIEW, "review", NULL, "[base]", "review changes since base in the background"},
     {CMD_MODEL, "model", NULL, "[name]", "switch models"},
     {CMD_AUTO, "auto", NULL, NULL, "edit and run commands without asking, or ask again"},
     {CMD_COPY, "copy", NULL, "[code]", "copy the last reply, or its last code block"},

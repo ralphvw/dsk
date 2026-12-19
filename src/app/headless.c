@@ -78,7 +78,8 @@ static void save(run *r) {
 static void on_event(const ag_event *ev, void *ud) {
     run *r = ud;
     switch (ev->kind) {
-    case AG_STEP: break;
+    case AG_STEP:
+    case AG_QUEUED: break;
     case AG_REASONING:
         if (r->verbose) {
             r->in_reasoning = true;

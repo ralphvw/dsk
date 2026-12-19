@@ -3,15 +3,16 @@
 A terminal harness for DeepSeek models, written in C.
 
 ```
-meson setup build-release --buildtype=release --prefix ~/.local
-meson install -C build-release    # puts dsk in ~/.local/bin
+./install.sh            # builds and installs dsk to ~/.local/bin
 export DEEPSEEK_API_KEY=sk-...
 dsk                     # interactive
 dsk -p "hello"          # one-shot, also reads stdin
 dsk -c                  # carry on the last conversation here
 ```
 
-After pulling changes, run `meson install -C build-release` again.
+`./install.sh` configures `build-release` the first time, and rebuilds and
+reinstalls on later runs. Pass a prefix (`./install.sh /opt/dsk`) or set
+`PREFIX` to install elsewhere.
 
 It reads, searches and edits files and runs commands in the current folder,
 asking before it changes anything. Auto mode (`⇧⇥`, or `--auto`) lets it go
