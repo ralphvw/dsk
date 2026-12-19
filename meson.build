@@ -135,6 +135,13 @@ if python.found()
   )
 endif
 
+# The reference page must keep up with the options and commands.
+if python.found()
+  test('docs', python,
+    args: ['-I', files('tests/docs.py'), dsk_exe, files('src/app/commands.c', 'docs/usage.md')],
+  )
+endif
+
 # Fuzzers need clang with libFuzzer, e.g. CC=$(brew --prefix llvm)/bin/clang.
 if get_option('fuzz')
   fuzz_args = ['-fsanitize=fuzzer,address,undefined', '-g']

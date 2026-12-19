@@ -15,7 +15,9 @@ After pulling changes, run `meson install -C build-release` again.
 
 It reads, searches and edits files and runs commands in the current folder,
 asking before it changes anything. Auto mode (`⇧⇥`, or `--auto`) lets it go
-ahead without asking. Type `/` for commands. Conversations are saved under `~/.local/share/dsk`.
+ahead without asking. Type `/` for commands. Conversations are saved under
+`~/.local/share/dsk`. Every option, command and key is in
+[docs/usage.md](docs/usage.md).
 
 Test with `meson test -C build`. For sanitizers, set up a second build dir with
 `-Db_sanitize=address,undefined`.
