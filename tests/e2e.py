@@ -284,6 +284,8 @@ def main():
             check=lambda: read("notes.txt") == "a final\n")
         run("runs commands with --yes", "shell", ["-p", "go", "-y"], 0, cwd=work,
             out_has=["tool said: from-shell", "Exit code: 4"], err=["Run", "exit 4"])
+        run("--auto is --yes", "shell", ["-p", "go", "--auto"], 0, cwd=work,
+            out_has=["tool said: from-shell"])
         run("tells the model about a tool that doesn't exist", "badtool", ["-p", "go"], 0,
             cwd=work, out_has=["tool said: There is no tool named"])
         run("keeps going over several rounds of tools", "two", ["-p", "go", "-v"], 0, cwd=work,

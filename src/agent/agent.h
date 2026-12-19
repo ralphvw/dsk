@@ -110,6 +110,9 @@ void agent_use(agent *a, llm_client *client, const char *model, long context_win
 /* A message the agent wrote itself (a nudge to carry on after compacting), not the user. */
 bool agent_internal_message(const llm_message *m);
 
+/* Whether tool calls that need a go-ahead ask, run or are refused, from the next call on. */
+void agent_set_policy(agent *a, ag_policy policy);
+
 bool agent_busy(const agent *a);
 bool agent_asking(const agent *a);
 /* Has the user granted this allow key for the session? */

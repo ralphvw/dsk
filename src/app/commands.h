@@ -4,7 +4,15 @@
 #include "core/str.h"
 
 /* Slash commands: what can be typed after a / in the prompt. */
-typedef enum { CMD_HELP, CMD_NEW, CMD_RESUME, CMD_COMPACT, CMD_MODEL, CMD_QUIT } cmd_id;
+typedef enum {
+    CMD_HELP,
+    CMD_NEW,
+    CMD_RESUME,
+    CMD_COMPACT,
+    CMD_MODEL,
+    CMD_AUTO,
+    CMD_QUIT,
+} cmd_id;
 
 typedef struct {
     cmd_id id;

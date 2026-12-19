@@ -8,6 +8,7 @@ static const command COMMANDS[] = {
     {CMD_RESUME, "resume", NULL, NULL, "pick up an earlier conversation"},
     {CMD_COMPACT, "compact", NULL, "[focus]", "summarize the conversation to free up context"},
     {CMD_MODEL, "model", NULL, "[name]", "switch models"},
+    {CMD_AUTO, "auto", NULL, NULL, "edit and run commands without asking, or ask again"},
     {CMD_QUIT, "quit", "exit", NULL, "leave dsk"},
 };
 

@@ -14,8 +14,8 @@ dsk -c                  # carry on the last conversation here
 After pulling changes, run `meson install -C build-release` again.
 
 It reads, searches and edits files and runs commands in the current folder,
-asking before it changes anything; with `-p`, `-y` lets it go ahead. Type `/`
-for commands. Conversations are saved under `~/.local/share/dsk`.
+asking before it changes anything. Auto mode (`⇧⇥`, or `--auto`) lets it go
+ahead without asking. Type `/` for commands. Conversations are saved under `~/.local/share/dsk`.
 
 Test with `meson test -C build`. For sanitizers, set up a second build dir with
 `-Db_sanitize=address,undefined`.

@@ -26,9 +26,10 @@
 #include <unistd.h>
 
 #define ESC_TIMEOUT_MS   25
-#define FRAME_FAST_MS    16 /* something is moving quickly */
-#define FRAME_CALM_MS    33 /* steady motion: thinking, a working tool */
-#define FRAME_AMBIENT_MS 50 /* only the background pulse */
+#define FRAME_FAST_MS    16  /* something is moving quickly */
+#define AUTO_FADE_MS     420 /* the status line's "auto" coming and going */
+#define FRAME_CALM_MS    33  /* steady motion: thinking, a working tool */
+#define FRAME_AMBIENT_MS 50  /* only the background pulse */
 #define SPLASH_IN_MS     1100
 #define SPLASH_OUT_MS    520
 #define MARGIN           UI_MARGIN
@@ -65,8 +66,11 @@ typedef struct {
     size_t live; /* the entry being streamed (a reply or a compaction), or SIZE_MAX */
     size_t tool; /* the tool entry being worked on, or SIZE_MAX */
     bool have_usage;
-    double spent;  /* USD since dsk started */
-    bool declined; /* the user said no: invite them to say what instead */
+    double spent;     /* USD since dsk started */
+    bool auto_mode;   /* tool calls run without asking */
+    uint64_t auto_at; /* when it last changed, for the status line's fade */
+    bool auto_told;   /* what auto mode means has been said once */
+    bool declined;    /* the user said no: invite them to say what instead */
 
     picker slash; /* commands matching what's typed after a / */
     char slash_for[64];
@@ -123,7 +127,8 @@ static uint64_t frame_interval(app *a, uint64_t now) {
     if (a->opts.debug_keys) return 0;
     bool intro = now < a->t0 + SPLASH_IN_MS + 900;
     bool leaving = a->splash_out && !splash_gone(a, now);
-    if (intro || leaving || transcript_fading(&a->tr, now) || waiting_for_words(a))
+    bool auto_fading = a->auto_at && now < a->auto_at + AUTO_FADE_MS;
+    if (intro || leaving || auto_fading || transcript_fading(&a->tr, now) || waiting_for_words(a))
         return FRAME_FAST_MS;
     entry *t = tool_entry(a);
     if (t && t->tstate == TOOL_RUNNING) return FRAME_CALM_MS;
@@ -269,7 +274,7 @@ static bool use_model(app *a, const char *model, buf *why) {
                 .params = params,
                 .context_window = window,
                 .cwd = ".",
-                .policy = AG_ASK_USER,
+                .policy = a->auto_mode ? AG_AUTO_ALLOW : AG_ASK_USER,
             };
             a->agent = agent_new(&ac, on_agent, a);
         }
@@ -481,12 +486,29 @@ static void show_help(app *a) {
     }
     buf_puts(&md, "\n**Keys**\n\n"
                   "- `⏎` send, `⌥⏎` new line\n"
+                  "- `⇧⇥` auto mode: edits and commands run without asking\n"
                   "- `esc` stop dsk, `⌃C` clear the input or quit\n"
                   "- `PgUp` `PgDn` scroll\n"
                   "\n"
                   "Conversations are saved as you go: `dsk -c` carries on the last one here.\n");
     note(a, ENTRY_INFO, buf_str(&md));
     buf_free(&md);
+}
+
+static void answer(app *a, int choice);
+
+/* Auto mode: edits and commands run without asking. Turning it on answers a pending prompt. */
+static void set_auto(app *a, bool on) {
+    if (a->auto_mode == on) return;
+    a->auto_mode = on;
+    a->auto_at = loop_now();
+    if (a->agent) agent_set_policy(a->agent, on ? AG_AUTO_ALLOW : AG_ASK_USER);
+    if (on && !a->auto_told) {
+        a->auto_told = true;
+        note(a, ENTRY_NOTE,
+             S("Auto mode: dsk edits files and runs commands without asking. ⇧⇥ to turn it off."));
+    }
+    if (on && a->tr.ask.active) answer(a, 0);
 }
 
 static void new_conversation(app *a) {
@@ -587,7 +609,7 @@ static void run_command(app *a, const command *cmd, str name, str args) {
         notef(a, ENTRY_NOTE, "There's no /%.*s. Type / to see the commands.", (int)name.n, name.p);
         return;
     }
-    bool needs_quiet = cmd->id != CMD_HELP && cmd->id != CMD_QUIT;
+    bool needs_quiet = cmd->id != CMD_HELP && cmd->id != CMD_AUTO && cmd->id != CMD_QUIT;
     if (needs_quiet && busy(a)) {
         note(a, ENTRY_NOTE, S("dsk is still working. Press esc to stop it first."));
         return;
@@ -618,6 +640,7 @@ static void run_command(app *a, const command *cmd, str name, str args) {
         else
             open_menu(a, MENU_MODEL);
         break;
+    case CMD_AUTO: set_auto(a, !a->auto_mode); break;
     case CMD_QUIT: loop_stop(a->loop); break;
     }
 }
@@ -753,11 +776,19 @@ static void draw_status(app *a, int y) {
     int x = screen_text(s, MARGIN, y, str_from(a->model), dim, s->cols);
     if (a->cfg->thinking == LLM_THINK_OFF)
         x = screen_text(s, x, y, S(" · no thinking"), dim, s->cols);
-    if (!a->agent) screen_text(s, x, y, S(" · no api key"), STYLE_FG(THEME_ERROR), s->cols);
+    if (!a->agent) x = screen_text(s, x, y, S(" · no api key"), STYLE_FG(THEME_ERROR), s->cols);
+    uint64_t now = loop_now();
+    double k = a->auto_at ? ease_out_cubic(anim_progress(now, a->auto_at, AUTO_FADE_MS)) : 1.0;
+    if (a->auto_mode || k < 1.0) { /* fades in to the accent, and out the same way */
+        double on = a->auto_mode ? k : 1.0 - k;
+        x = screen_text(s, x, y, S(" · "), dim, s->cols);
+        screen_text(s, x, y, S("auto"), STYLE_FG(color_mix(THEME_FAINT, THEME_ACCENT, on)),
+                    s->cols);
+    }
 
     char right[96];
     if (a->tr.ask.active) {
-        snprintf(right, sizeof(right), "↑↓ choose   ⏎ confirm   esc no");
+        snprintf(right, sizeof(right), "↑↓ choose   ⏎ confirm   ⇧⇥ auto   esc no");
     } else if (a->menu_kind != MENU_NONE) {
         snprintf(right, sizeof(right), "↑↓ choose   ⏎ %s   esc cancel",
                  a->menu_kind == MENU_MODEL ? "use" : "open");
@@ -1017,6 +1048,10 @@ static void handle_event(app *a, const input_event *ev) {
         handle_debug_key(a, ev);
         return;
     }
+    if (ev->kind == INPUT_KEY && ev->key == KEY_TAB && ev->mods == MOD_SHIFT) {
+        set_auto(a, !a->auto_mode);
+        return;
+    }
     if (handle_prompt_key(a, ev)) return;
     if (handle_menu_key(a, ev)) return;
     if (ev->kind == INPUT_KEY && ev->key == KEY_CHAR && ev->mods == MOD_CTRL) {
@@ -1144,6 +1179,8 @@ int app_run(const app_options *opts) {
     a.loop = loop_new();
     a.t0 = loop_now();
     a.focused = true;
+    a.auto_mode = opts->auto_mode;
+    a.auto_told = opts->auto_mode; /* they asked for it by name */
     a.live = a.tool = SIZE_MAX;
     transcript_init(&a.tr);
     a.tr.motion = a.cfg->motion;

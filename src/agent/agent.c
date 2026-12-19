@@ -605,6 +605,10 @@ bool agent_internal_message(const llm_message *m) {
 bool agent_busy(const agent *a) {
     return a->st != ST_IDLE;
 }
+void agent_set_policy(agent *a, ag_policy policy) {
+    a->cfg.policy = policy;
+}
+
 bool agent_asking(const agent *a) {
     return a->st == ST_ASKING;
 }

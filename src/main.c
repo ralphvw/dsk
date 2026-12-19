@@ -15,7 +15,7 @@ static void usage(FILE *f) {
           "  -m, --model NAME    deepseek-flash (default) or deepseek-v4-pro\n"
           "      --effort LEVEL  reasoning effort: low, high or max\n"
           "      --no-think      answer without thinking first\n"
-          "  -y, --yes           with -p: allow edits and commands without asking\n"
+          "  -y, --yes, --auto   allow edits and commands without asking (⇧⇥ in dsk)\n"
           "  -v, --verbose       with -p: show thinking and token usage on stderr\n"
           "      --keys          show how key presses decode, for debugging terminals\n"
           "      --version       print the version\n"
@@ -57,8 +57,8 @@ int main(int argc, char **argv) {
             cfg.thinking = LLM_THINK_OFF;
         } else if (is(a, "-v", "--verbose")) {
             hopts.verbose = true;
-        } else if (is(a, "-y", "--yes")) {
-            hopts.yes = true;
+        } else if (is(a, "-y", "--yes") || is(a, NULL, "--auto")) {
+            hopts.yes = opts.auto_mode = true;
         } else if (is(a, NULL, "--keys")) {
             opts.debug_keys = true;
         } else if (is(a, NULL, "--version")) {
