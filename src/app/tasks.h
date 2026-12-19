@@ -58,6 +58,8 @@ void tasks_free(task_manager *m);
 /* Returns the new task's id, or 0 if it couldn't start. */
 uint64_t task_start(task_manager *m, const task_spec *spec);
 bool task_cancel(task_manager *m, uint64_t id);
+/* Cancel every running task; returns how many were cancelled. */
+size_t tasks_cancel_all(task_manager *m);
 size_t tasks_running(const task_manager *m);
 
 #endif

@@ -47,11 +47,22 @@ static void release_task_resources(task *t) {
     }
 }
 
+static void free_task(task *t);
+
 static void on_task_reap(loop *l, void *ud) {
     UNUSED(l);
     task *t = ud;
+    task_manager *m = t->manager;
     t->reap_timer = 0;
     release_task_resources(t);
+    if (m) {
+        for (size_t i = 0; i < m->tasks.n; i++) {
+            if (m->tasks.items[i] != t) continue;
+            m->tasks.items[i] = m->tasks.items[--m->tasks.n];
+            break;
+        }
+    }
+    free_task(t);
 }
 
 static void on_task_event(const ag_event *ev, void *ud) {
@@ -140,10 +151,8 @@ static void free_task(task *t) {
         loop_cancel(m->l, t->reap_timer);
         t->reap_timer = 0;
     }
-    if (t->agent) {
-        if (agent_busy(t->agent)) agent_cancel(t->agent);
-        release_task_resources(t);
-    }
+    if (t->agent && agent_busy(t->agent)) agent_cancel(t->agent);
+    release_task_resources(t);
     buf_free(&t->title);
     buf_free(&t->output);
     buf_free(&t->status);
@@ -218,6 +227,19 @@ bool task_cancel(task_manager *m, uint64_t id) {
     if (!agent_busy(t->agent)) return false;
     agent_cancel(t->agent);
     return true;
+}
+
+size_t tasks_cancel_all(task_manager *m) {
+    size_t n = 0;
+    if (!m) return 0;
+    size_t count = m->tasks.n;
+    for (size_t i = 0; i < count; i++) {
+        task *t = m->tasks.items[i];
+        if (t->state != TASK_RUNNING || !t->agent || !agent_busy(t->agent)) continue;
+        agent_cancel(t->agent);
+        n++;
+    }
+    return n;
 }
 
 size_t tasks_running(const task_manager *m) {

@@ -77,7 +77,9 @@ static void on_fake_timer(loop *l, void *ud) {
     s->timer = 0;
     if (s->cancelled) return;
     fake_ctx *ctx = s->ctx;
-    const fake_reply *r = &ctx->replies[s->reply_index];
+    static const fake_reply fallback = {.content = "done"};
+    const fake_reply *r =
+        s->reply_index < ctx->nreplies ? &ctx->replies[s->reply_index] : &fallback;
     if (r->error) {
         llm_event ev = {.kind = LLM_EV_ERROR,
                         .text = str_from(r->error_text ? r->error_text : "fake error")};
@@ -343,6 +345,13 @@ static void review_prompt(void) {
     CHECK(str_find(buf_str(&out), S("```diff")) != NULL);
     CHECK(str_find(str_from(review_system_prompt()), S("read-only")) != NULL);
 
+    /* A diff containing a code fence gets a longer delimiter. */
+    review_build_prompt("main", S("+```c\n+int x;\n"), &out);
+    CHECK(str_find(buf_str(&out), S("````diff")) != NULL);
+    CHECK(str_find(buf_str(&out), S("````\n")) != NULL);
+    CHECK_EQ(review_diff_limit(0), (size_t)1 << 20);
+    CHECK_EQ(review_diff_limit(32000), (size_t)64000);
+
     size_t n;
     const char *const *tools = review_tools(&n);
     CHECK_EQ(n, 3);
@@ -350,7 +359,7 @@ static void review_prompt(void) {
     buf_free(&out);
 
     buf diff = {0}, err = {0};
-    CHECK(!review_collect_diff(".", "-bad", &diff, &err));
+    CHECK(!review_collect_diff(".", "-bad", review_diff_limit(0), &diff, &err));
     CHECK(err.len > 0);
     buf_free(&diff);
     buf_free(&err);
@@ -361,16 +370,19 @@ static void collects_git_diff(void) {
     CHECK(mkdtemp(dir) != NULL);
     char cmd[1024];
     snprintf(cmd, sizeof(cmd),
-             "cd '%s' && git init -q && git config user.email t@example.com && "
-             "git config user.name tester && printf 'a\\nb\\n' > f.txt && git add f.txt && "
-             "git commit -qm one && printf 'a\\nc\\n' > f.txt && git add f.txt && "
-             "git commit -qm two",
+             "cd '%s' && git init -q && printf 'a\\nb\\n' > f.txt && git add f.txt && "
+             "git -c user.email=t@example.com -c user.name=tester -c commit.gpgsign=false "
+             "commit -qm one && printf 'a\\nc\\n' > f.txt && git add f.txt && "
+             "git -c user.email=t@example.com -c user.name=tester -c commit.gpgsign=false "
+             "commit -qm two",
              dir);
     CHECK(system(cmd) == 0);
     buf diff = {0}, err = {0};
-    CHECK(review_collect_diff(dir, "HEAD~1", &diff, &err));
+    CHECK(review_collect_diff(dir, "HEAD~1", review_diff_limit(0), &diff, &err));
     CHECK(str_find(buf_str(&diff), S("-b")) != NULL);
     CHECK(str_find(buf_str(&diff), S("+c")) != NULL);
+    CHECK(review_collect_diff(dir, "HEAD~1", 20, &diff, &err));
+    CHECK(str_find(buf_str(&diff), S("[diff truncated")) != NULL);
     buf_free(&diff);
     buf_free(&err);
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);

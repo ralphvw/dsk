@@ -1,18 +1,23 @@
 #include "app/review.h"
 
+#include "loop/loop.h"
+
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define REVIEW_DIFF_MAX (1u << 20)
-#define REVIEW_ERR_MAX  (4u << 10)
+#define REVIEW_DIFF_MAX   (1u << 20)
+#define REVIEW_ERR_MAX    (4u << 10)
+#define REVIEW_TIMEOUT_MS 15000
 
-static char REVIEW_SYSTEM[] =
+static const char REVIEW_SYSTEM[] =
     "You are an independent code reviewer. Review the change the user provides for bugs, "
     "regressions, security issues, edge cases and missing tests. Use the read-only tools to "
     "inspect files in the project when you need context, but stay focused and only read what "
@@ -31,13 +36,37 @@ const char *const *review_tools(size_t *n) {
     return REVIEW_TOOLS;
 }
 
+size_t review_diff_limit(long context_window) {
+    if (context_window <= 0) return REVIEW_DIFF_MAX;
+    /* About half the window at the agent's rough 4 bytes per token. */
+    size_t fit = (size_t)context_window * 2;
+    return MIN(fit, (size_t)REVIEW_DIFF_MAX);
+}
+
+static size_t fence_for(str diff) {
+    size_t best = 0, run = 0;
+    for (size_t i = 0; i < diff.n; i++) {
+        if (diff.p[i] == '`') {
+            if (++run > best) best = run;
+        } else {
+            run = 0;
+        }
+    }
+    return MAX((size_t)3, best + 1);
+}
+
 void review_build_prompt(const char *base, str diff, buf *out) {
     buf_clear(out);
     buf_printf(out, "Please review the changes since `%s` (`%s...HEAD`).\n\n", base, base);
-    buf_puts(out, "```diff\n");
+    size_t fence = fence_for(diff);
+    for (size_t i = 0; i < fence; i++)
+        buf_putc(out, '`');
+    buf_puts(out, "diff\n");
     buf_append(out, diff.p, diff.n);
     if (!diff.n || diff.p[diff.n - 1] != '\n') buf_putc(out, '\n');
-    buf_puts(out, "```\n");
+    for (size_t i = 0; i < fence; i++)
+        buf_putc(out, '`');
+    buf_putc(out, '\n');
 }
 
 static bool valid_ref(const char *ref) {
@@ -53,13 +82,14 @@ static void trim_err(buf *err) {
         err->data[--err->len] = '\0';
 }
 
-bool review_collect_diff(const char *cwd, const char *base, buf *diff, buf *err) {
+bool review_collect_diff(const char *cwd, const char *base, size_t max_bytes, buf *diff, buf *err) {
     buf_clear(diff);
     buf_clear(err);
     if (!valid_ref(base)) {
         buf_puts(err, "The review base must be one branch, tag or commit name.");
         return false;
     }
+    size_t cap = max_bytes ? MIN(max_bytes, (size_t)REVIEW_DIFF_MAX) : (size_t)REVIEW_DIFF_MAX;
     char spec[260];
     snprintf(spec, sizeof(spec), "%s...HEAD", base);
     int out[2] = {-1, -1}, errp[2] = {-1, -1};
@@ -103,12 +133,23 @@ bool review_collect_diff(const char *cwd, const char *base, buf *diff, buf *err)
 
     int fds[2] = {out[0], errp[0]};
     bool open_fd[2] = {true, true};
-    bool truncated = false;
-    while (open_fd[0] || open_fd[1]) {
+    bool truncated = false, timed_out = false;
+    uint64_t deadline = loop_now() + REVIEW_TIMEOUT_MS;
+    while ((open_fd[0] || open_fd[1]) && !timed_out) {
+        uint64_t now = loop_now();
+        if (now >= deadline) {
+            timed_out = true;
+            break;
+        }
+        int wait = (int)MIN(deadline - now, (uint64_t)INT_MAX);
         struct pollfd pfd[2] = {{fds[0], POLLIN, 0}, {fds[1], POLLIN, 0}};
-        int ready = poll(pfd, 2, -1);
+        int ready = poll(pfd, 2, wait);
         if (ready < 0) {
             if (errno == EINTR) continue;
+            break;
+        }
+        if (ready == 0) {
+            timed_out = true;
             break;
         }
         for (int i = 0; i < 2; i++) {
@@ -116,9 +157,9 @@ bool review_collect_diff(const char *cwd, const char *base, buf *diff, buf *err)
             char chunk[8192];
             ssize_t n = read(fds[i], chunk, sizeof(chunk));
             if (n > 0) {
-                size_t cap = i == 0 ? (size_t)REVIEW_DIFF_MAX : (size_t)REVIEW_ERR_MAX;
+                size_t limit = i == 0 ? cap : (size_t)REVIEW_ERR_MAX;
                 buf *dst = i == 0 ? diff : err;
-                size_t take = dst->len < cap ? MIN((size_t)n, cap - dst->len) : 0;
+                size_t take = dst->len < limit ? MIN((size_t)n, limit - dst->len) : 0;
                 if (take) buf_append(dst, chunk, take);
                 if ((size_t)n > take) truncated |= i == 0;
             } else if (n == 0 || (errno != EINTR && errno != EAGAIN)) {
@@ -128,12 +169,40 @@ bool review_collect_diff(const char *cwd, const char *base, buf *diff, buf *err)
             }
         }
     }
+    if (timed_out) kill(pid, SIGKILL);
     for (int i = 0; i < 2; i++)
         if (fds[i] >= 0) close(fds[i]);
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
-        ;
-    if (truncated) buf_puts(diff, "\n[diff truncated]\n");
+    for (;;) {
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid) break;
+        if (w < 0 && errno != EINTR) {
+            status = 0;
+            break;
+        }
+        if (timed_out || loop_now() >= deadline) {
+            kill(pid, SIGKILL);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+                ;
+            timed_out = true;
+            break;
+        }
+        usleep(1000);
+    }
+    if (timed_out) {
+        buf_clear(diff);
+        buf_clear(err);
+        buf_puts(err, "git diff timed out");
+        return false;
+    }
+    if (truncated) {
+        size_t cut = diff->len;
+        while (cut > 0 && diff->data[cut - 1] != '\n')
+            cut--;
+        diff->len = cut;
+        if (diff->data) diff->data[cut] = '\0';
+        buf_printf(diff, "\n[diff truncated at %zu bytes]\n", cap);
+    }
     trim_err(err);
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         if (!err->len)

@@ -30,7 +30,7 @@ Type `/` in dsk for a list; `⇥` completes, `⏎` runs.
 | `/new` (or `/clear`) | Start a fresh conversation. |
 | `/resume` | Pick up an earlier conversation from this folder. |
 | `/compact [focus]` | Summarize the conversation to free up context, keeping what `focus` names. dsk also does this by itself when the context is nearly full. |
-| `/review [base]` | Start a read-only background review of changes since `base` (default `main`) and add the review to the conversation when it finishes. |
+| `/review [base]` | Start a read-only background review of committed changes in `base...HEAD` (default `main`, uncommitted changes aren't included) and add the review to the conversation when it finishes. |
 | `/model [name]` | Switch models: pick from a list, or name one. |
 | `/auto` | Turn auto mode on or off. |
 | `/copy [code]` | Copy the last reply as markdown, or with `code`, its last code block. |
