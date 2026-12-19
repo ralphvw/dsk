@@ -17,8 +17,10 @@
 
 #if defined(__GNUC__) || defined(__clang__)
 #define DSK_PRINTF(fmt, args) __attribute__((format(printf, fmt, args)))
+#define DSK_MAYBE_UNUSED      __attribute__((unused))
 #else
 #define DSK_PRINTF(fmt, args)
+#define DSK_MAYBE_UNUSED
 #endif
 
 /* Grow a dynamic array so it holds at least `need` elements. */

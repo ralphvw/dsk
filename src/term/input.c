@@ -39,13 +39,6 @@ static int key(input_event *ev, key_code k, uint32_t cp, unsigned mods) {
     return EVENT;
 }
 
-static const char *find(const char *hay, size_t n, const char *needle, size_t m) {
-    if (m > n) return NULL;
-    for (size_t i = 0; i + m <= n; i++)
-        if (hay[i] == needle[0] && memcmp(hay + i, needle, m) == 0) return hay + i;
-    return NULL;
-}
-
 /* A single key without an ESC prefix. */
 static int decode_plain(const unsigned char *p, size_t n, bool flush, input_event *ev,
                         size_t *used) {
@@ -295,7 +288,8 @@ static bool take_paste(input_decoder *d, input_event *ev) {
     buf_append(&d->paste, d->pending.data + d->pos, d->pending.len - d->pos);
     d->pos = 0;
     buf_clear(&d->pending);
-    const char *end = find(d->paste.data, d->paste.len, PASTE_END, PASTE_END_LEN);
+    const char *end =
+        str_find(str_make(d->paste.data, d->paste.len), str_make(PASTE_END, PASTE_END_LEN));
     if (!end) return false;
     size_t text_len = (size_t)(end - d->paste.data);
     size_t rest = d->paste.len - text_len - PASTE_END_LEN;

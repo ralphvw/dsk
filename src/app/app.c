@@ -107,11 +107,11 @@ static bool busy(const app *a) {
 }
 
 static entry *live_entry(app *a) {
-    return a->live < a->tr.n ? &a->tr.entries[a->live] : NULL;
+    return a->live < a->tr.entries.n ? &a->tr.entries.items[a->live] : NULL;
 }
 
 static entry *tool_entry(app *a) {
-    return a->tool < a->tr.n ? &a->tr.entries[a->tool] : NULL;
+    return a->tool < a->tr.entries.n ? &a->tr.entries.items[a->tool] : NULL;
 }
 
 static bool waiting_for_words(app *a) {
@@ -344,7 +344,7 @@ static void on_agent(const ag_event *ev, void *ud) {
         e = transcript_add(&a->tr, ENTRY_ASSISTANT, S(""), now);
         e->live = true;
         e->think_start = now;
-        a->live = a->tr.n - 1;
+        a->live = a->tr.entries.n - 1;
         break;
     case AG_REASONING:
         if (!e) break;
@@ -370,7 +370,7 @@ static void on_agent(const ag_event *ev, void *ud) {
         if (!e->think_end) e->think_end = now;
         if (strcmp(ev->finish_reason, "stop") != 0 && strcmp(ev->finish_reason, "tool_calls") != 0)
             snprintf(e->status, sizeof(e->status), "stopped early: %s", ev->finish_reason);
-        if (!e->text.len && !e->reasoning.len && !e->status[0] && a->live == a->tr.n - 1)
+        if (!e->text.len && !e->reasoning.len && !e->status[0] && a->live == a->tr.entries.n - 1)
             transcript_drop_last(&a->tr); /* a silent step straight to tools */
         a->live = SIZE_MAX;
         break;
@@ -380,7 +380,7 @@ static void on_agent(const ag_event *ev, void *ud) {
         snprintf(t->verb, sizeof(t->verb), "%s", p->verb);
         buf_append_str(&t->subject, buf_str(&p->subject));
         t->tstate = TOOL_PLANNED;
-        a->tool = a->tr.n - 1;
+        a->tool = a->tr.entries.n - 1;
         break;
     }
     case AG_ASK: {
@@ -422,20 +422,20 @@ static void on_agent(const ag_event *ev, void *ud) {
     }
     case AG_COMPACT:
         /* a reply that overflowed before saying anything gives way to the summary */
-        if (e && e->live && !e->text.len && !e->reasoning.len && a->live == a->tr.n - 1)
+        if (e && e->live && !e->text.len && !e->reasoning.len && a->live == a->tr.entries.n - 1)
             transcript_drop_last(&a->tr);
         e = transcript_add(&a->tr, ENTRY_COMPACT, S(""), now);
         e->live = true;
         e->think_start = now;
         if (ev->automatic) snprintf(e->status, sizeof(e->status), "to make room");
-        a->live = a->tr.n - 1;
+        a->live = a->tr.entries.n - 1;
         leave_splash(a);
         break;
     case AG_COMPACTED: {
         if (ev->usage) add_cost(a, ev->usage);
         if (a->session) session_compacted(a->session, agent_summary(a->agent), history_len(a));
         if (!e) break;
-        char before[16], after[16];
+        char before[32], after[32];
         fmt_tokens(ev->tokens_before, before, sizeof(before));
         fmt_tokens(agent_context(a->agent), after, sizeof(after));
         buf_clear(&e->text);
@@ -540,9 +540,9 @@ static void copy_text(app *a, str text, const char *what) {
 /* /copy: the last reply as written (markdown), or the last code block in it. */
 static void copy_reply(app *a, const char *arg) {
     const entry *e = NULL;
-    for (size_t i = a->tr.n; i-- > 0;)
-        if (a->tr.entries[i].kind == ENTRY_ASSISTANT && a->tr.entries[i].text.len) {
-            e = &a->tr.entries[i];
+    for (size_t i = a->tr.entries.n; i-- > 0;)
+        if (a->tr.entries.items[i].kind == ENTRY_ASSISTANT && a->tr.entries.items[i].text.len) {
+            e = &a->tr.entries.items[i];
             break;
         }
     if (!e) {
@@ -581,7 +581,7 @@ static void handle_mouse(app *a, const input_event *ev) {
     case MOUSE_WHEEL_DOWN: a->tr.scroll = MAX(0, a->tr.scroll - WHEEL_ROWS); break;
     case MOUSE_PRESS: {
         if (ev->button != 0) break;
-        if (ev->y >= a->content_h || !a->tr.n) { /* below the conversation */
+        if (ev->y >= a->content_h || !a->tr.entries.n) { /* below the conversation */
             transcript_select_clear(&a->tr);
             break;
         }
@@ -676,7 +676,7 @@ static void open_menu(app *a, menu_kind kind) {
         }
         free(list);
         snprintf(a->menu.title, sizeof(a->menu.title), "Resume a conversation");
-        if (!a->menu.n)
+        if (!a->menu.items.n)
             note(a, ENTRY_NOTE, S("There are no earlier conversations in this folder."));
     } else {
         size_t n;
@@ -693,7 +693,7 @@ static void open_menu(app *a, menu_kind kind) {
         }
         snprintf(a->menu.title, sizeof(a->menu.title), "Switch models");
     }
-    if (!a->menu.n) a->menu_kind = MENU_NONE;
+    if (!a->menu.items.n) a->menu_kind = MENU_NONE;
 }
 
 static void close_menu(app *a) {
@@ -790,7 +790,7 @@ static bool slash_active(app *a) {
             snprintf(it->key, sizeof(it->key), "%s", found[i]->name);
         }
     }
-    return a->slash.n > 0;
+    return a->slash.items.n > 0;
 }
 
 static void draw_centered(screen *s, int y, str text, style st) {
@@ -930,7 +930,7 @@ static void draw_status(app *a, int y) {
     } else if (busy(a)) {
         snprintf(right, sizeof(right), "esc to stop");
     } else if (a->have_usage && history_len(a) > 1) {
-        char tok[16];
+        char tok[32];
         fmt_tokens(agent_context(a->agent), tok, sizeof(tok));
         snprintf(right, sizeof(right), "%s tokens · $%.*f", tok, a->spent < 0.01 ? 4 : 2, a->spent);
     } else {
@@ -1014,10 +1014,11 @@ static void render(app *a) {
         picker *list = a->menu_kind != MENU_NONE ? &a->menu : slash_active(a) ? &a->slash : NULL;
         int list_h = list ? MIN(picker_height(list), over_y - 4) : 0;
         int content = over_y - 1 - list_h;
-        if (a->tr.n && !a->splash_out) leave_splash(a); /* words on screen: the whale goes */
+        if (a->tr.entries.n && !a->splash_out)
+            leave_splash(a); /* words on screen: the whale goes */
         if (!splash_gone(a, now)) draw_splash(a, content, now);
         /* the pings travel only through the open water above the conversation */
-        int open = a->tr.n ? transcript_draw(&a->tr, s, content, now) - 1 : content;
+        int open = a->tr.entries.n ? transcript_draw(&a->tr, s, content, now) - 1 : content;
         a->content_h = content;
         str copied;
         if (transcript_copied(&a->tr, &copied)) copy_text(a, copied, NULL);
@@ -1165,7 +1166,8 @@ static bool handle_menu_key(app *a, const input_event *ev) {
     case KEY_ESCAPE: close_menu(a); break;
     case KEY_CHAR:
         if (ev->mods == MOD_CTRL && (ev->cp == 'c' || ev->cp == 'g')) close_menu(a);
-        if (!ev->mods && ev->cp >= '1' && ev->cp <= '9' && ev->cp - '1' < (uint32_t)a->menu.n) {
+        if (!ev->mods && ev->cp >= '1' && ev->cp <= '9' &&
+            ev->cp - '1' < (uint32_t)a->menu.items.n) {
             a->menu.choice = (int)(ev->cp - '1');
             choose_menu(a);
         }

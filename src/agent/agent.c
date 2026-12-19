@@ -1,5 +1,7 @@
 #include "agent/agent.h"
 
+#include "core/vec.h"
+
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +30,9 @@ typedef enum {
     AFTER_CONTINUE, /* the context overflowed mid-turn: carry on with the task */
 } after_compact;
 
+VEC_DECLARE(msg_vec, llm_message);
+VEC_DECLARE(grants_vec, char *);
+
 struct agent {
     agent_config cfg;
     char *cwd;
@@ -40,8 +45,7 @@ struct agent {
     llm_tool *tools;
     size_t ntools;
 
-    llm_message *msgs;
-    size_t nmsgs, capmsgs;
+    msg_vec msgs;
     state st;
     llm_stream *stream;
     loop_timer_id kick;
@@ -56,8 +60,7 @@ struct agent {
     buf pending;    /* AFTER_SEND: the message to send */
     bool recovered; /* compacted once already this turn after an overflow */
 
-    char **grants;
-    size_t ngrants, capgrants;
+    grants_vec grants;
 };
 
 static const char COMPACT_REQUEST[] =
@@ -87,12 +90,11 @@ static void emit(agent *a, ag_event ev) {
 }
 
 static void push(agent *a, llm_message m) {
-    ARRAY_GROW(a->msgs, a->capmsgs, a->nmsgs + 1);
-    a->msgs[a->nmsgs++] = m;
+    msg_vec_push(&a->msgs, m);
 }
 
 static void pop(agent *a) {
-    llm_message_free(&a->msgs[--a->nmsgs]);
+    llm_message_free(&a->msgs.items[--a->msgs.n]);
 }
 
 static void end_turn(agent *a, ag_end reason) {
@@ -129,9 +131,9 @@ static void set_system(agent *a) {
                    a->summary);
     llm_message m = llm_text(LLM_SYSTEM, buf_str(&b));
     buf_free(&b);
-    if (a->nmsgs) {
-        llm_message_free(&a->msgs[0]);
-        a->msgs[0] = m;
+    if (a->msgs.n) {
+        llm_message_free(&a->msgs.items[0]);
+        a->msgs.items[0] = m;
     } else {
         push(a, m);
     }
@@ -139,7 +141,7 @@ static void set_system(agent *a) {
 
 /* Forget everything after the system prompt. */
 static void clear_history(agent *a) {
-    while (a->nmsgs > 1)
+    while (a->msgs.n > 1)
         pop(a);
 }
 
@@ -154,11 +156,11 @@ static llm_params request_params(const agent *a) {
 /* ---- tool results ------------------------------------------------------------- */
 
 static const llm_tool_call *current_call(const agent *a) {
-    return &a->msgs[a->asker].tool_calls[a->call];
+    return &a->msgs.items[a->asker].tool_calls[a->call];
 }
 
 static size_t ncalls(const agent *a) {
-    return a->msgs[a->asker].ntool_calls;
+    return a->msgs.items[a->asker].ntool_calls;
 }
 
 static llm_message result_message(const llm_tool_call *tc, str content, str summary, bool error) {
@@ -274,7 +276,7 @@ static void on_llm_event(const llm_event *ev, void *ud) {
         emit(a, (ag_event){
                     .kind = AG_STEP_DONE, .usage = ev->usage, .finish_reason = ev->finish_reason});
         if (ev->message->ntool_calls) {
-            a->asker = a->nmsgs - 1;
+            a->asker = a->msgs.n - 1;
             a->call = 0;
             schedule(a);
         } else {
@@ -284,13 +286,13 @@ static void on_llm_event(const llm_event *ev, void *ud) {
     case LLM_EV_ERROR:
         a->stream = NULL;
         /* too long for the model: summarize what there is and carry on, once a turn */
-        if (ev->error == LLM_ERR_CONTEXT && !a->recovered && a->nmsgs > 2) {
+        if (ev->error == LLM_ERR_CONTEXT && !a->recovered && a->msgs.n > 2) {
             a->recovered = true;
             start_compact(a, S(""), AFTER_CONTINUE);
             break;
         }
         /* a first reply that never came: forget the prompt, so the next one starts clean */
-        if (a->steps == 1 && a->nmsgs && a->msgs[a->nmsgs - 1].role == LLM_USER) pop(a);
+        if (a->steps == 1 && a->msgs.n && a->msgs.items[a->msgs.n - 1].role == LLM_USER) pop(a);
         emit(a, (ag_event){
                     .kind = AG_ERROR, .text = ev->text, .status = ev->status, .error = ev->error});
         end_turn(a, AG_END_FAILED);
@@ -307,7 +309,7 @@ static void step(agent *a) {
     a->st = ST_STREAMING;
     emit(a, (ag_event){.kind = AG_STEP});
     llm_params p = request_params(a);
-    a->stream = llm_chat(a->cfg.client, &p, a->msgs, a->nmsgs, on_llm_event, a);
+    a->stream = llm_chat(a->cfg.client, &p, a->msgs.items, a->msgs.n, on_llm_event, a);
 }
 
 /* ---- compaction ----------------------------------------------------------------- */
@@ -318,7 +320,7 @@ static void finish_compact(agent *a, str summary, const llm_usage *usage) {
     a->summary = xstrndup(summary.p, summary.n);
     clear_history(a);
     set_system(a);
-    a->context = estimate_tokens(a->msgs, a->nmsgs);
+    a->context = estimate_tokens(a->msgs.items, a->msgs.n);
     a->st = ST_BETWEEN; /* not idle: the turn may go on */
     emit(a, (ag_event){
                 .kind = AG_COMPACTED, .text = summary, .usage = usage, .tokens_before = before});
@@ -359,7 +361,8 @@ static void on_compact_event(const llm_event *ev, void *ud) {
     }
     case LLM_EV_ERROR:
         a->stream = NULL;
-        if (a->after == AFTER_CONTINUE && a->steps == 1 && a->msgs[a->nmsgs - 1].role == LLM_USER)
+        if (a->after == AFTER_CONTINUE && a->steps == 1 &&
+            a->msgs.items[a->msgs.n - 1].role == LLM_USER)
             pop(a); /* as if the first reply had simply failed */
         buf_clear(&a->pending);
         emit(a, (ag_event){
@@ -383,7 +386,7 @@ static void start_compact(agent *a, str focus, after_compact after) {
     push(a, llm_text(LLM_USER, buf_str(&request)));
     buf_free(&request);
     llm_params p = request_params(a);
-    a->stream = llm_chat(a->cfg.client, &p, a->msgs, a->nmsgs, on_compact_event, a);
+    a->stream = llm_chat(a->cfg.client, &p, a->msgs.items, a->msgs.n, on_compact_event, a);
     pop(a); /* the stream has its own copy of the request */
 }
 
@@ -427,12 +430,12 @@ void agent_free(agent *a) {
     llm_cancel(a->stream);
     loop_cancel(a->cfg.loop, a->kick);
     tool_free(a->job);
-    for (size_t i = 0; i < a->nmsgs; i++)
-        llm_message_free(&a->msgs[i]);
-    free(a->msgs);
-    for (size_t i = 0; i < a->ngrants; i++)
-        free(a->grants[i]);
-    free(a->grants);
+    for (size_t i = 0; i < a->msgs.n; i++)
+        llm_message_free(&a->msgs.items[i]);
+    msg_vec_free(&a->msgs);
+    for (size_t i = 0; i < a->grants.n; i++)
+        free(a->grants.items[i]);
+    grants_vec_free(&a->grants);
     free(a->tools);
     buf_free(&a->partial);
     buf_free(&a->pending);
@@ -448,7 +451,7 @@ void agent_send(agent *a, str text) {
     a->steps = 0;
     a->recovered = false;
     long window = a->cfg.context_window;
-    if (window > 0 && a->nmsgs > 1 && (double)agent_context(a) >= COMPACT_AT * (double)window) {
+    if (window > 0 && a->msgs.n > 1 && (double)agent_context(a) >= COMPACT_AT * (double)window) {
         buf_clear(&a->pending);
         buf_append_str(&a->pending, text);
         start_compact(a, S(""), AFTER_SEND);
@@ -460,7 +463,7 @@ void agent_send(agent *a, str text) {
 
 void agent_compact(agent *a, str focus) {
     if (a->st != ST_IDLE) return;
-    if (a->nmsgs <= 1) { /* nothing to summarize */
+    if (a->msgs.n <= 1) { /* nothing to summarize */
         end_turn(a, AG_END_COMPACTED);
         return;
     }
@@ -483,8 +486,7 @@ void agent_answer(agent *a, ag_answer answer) {
     }
     if (answer == AG_ALLOW_SESSION && plan->allow_key.len &&
         !agent_granted(a, buf_str(&plan->allow_key))) {
-        ARRAY_GROW(a->grants, a->capgrants, a->ngrants + 1);
-        a->grants[a->ngrants++] = xstrndup(plan->allow_key.data, plan->allow_key.len);
+        grants_vec_push(&a->grants, xstrndup(plan->allow_key.data, plan->allow_key.len));
     }
     run_job(a);
 }
@@ -497,7 +499,7 @@ void agent_cancel(agent *a) {
         a->stream = NULL;
         if (a->partial.len) /* keep what was said, so the model knows where it stopped */
             push(a, llm_text(LLM_ASSISTANT, buf_str(&a->partial)));
-        else if (a->steps == 1 && a->msgs[a->nmsgs - 1].role == LLM_USER)
+        else if (a->steps == 1 && a->msgs.items[a->msgs.n - 1].role == LLM_USER)
             pop(a);
         break;
     case ST_COMPACTING: /* the conversation stays as it was */
@@ -505,7 +507,8 @@ void agent_cancel(agent *a) {
         a->stream = NULL;
         buf_clear(&a->pending);
         /* stopped while recovering from a first reply that overflowed: as if it had failed */
-        if (a->after == AFTER_CONTINUE && a->steps == 1 && a->msgs[a->nmsgs - 1].role == LLM_USER)
+        if (a->after == AFTER_CONTINUE && a->steps == 1 &&
+            a->msgs.items[a->msgs.n - 1].role == LLM_USER)
             pop(a);
         break;
     case ST_BETWEEN:
@@ -524,8 +527,8 @@ void agent_cancel(agent *a) {
 }
 
 const llm_message *agent_history(const agent *a, size_t *n) {
-    *n = a->nmsgs;
-    return a->msgs;
+    *n = a->msgs.n;
+    return a->msgs.items;
 }
 
 const char *agent_summary(const agent *a) {
@@ -533,7 +536,7 @@ const char *agent_summary(const agent *a) {
 }
 
 long agent_context(const agent *a) {
-    return a->context ? a->context : estimate_tokens(a->msgs, a->nmsgs);
+    return a->context ? a->context : estimate_tokens(a->msgs.items, a->msgs.n);
 }
 
 void agent_restore(agent *a, const llm_message *msgs, size_t n, const char *summary) {
@@ -545,7 +548,7 @@ void agent_restore(agent *a, const llm_message *msgs, size_t n, const char *summ
     for (size_t i = 0; i < n; i++) {
         const llm_message *m = &msgs[i];
         if (m->role == LLM_SYSTEM || m->role == LLM_TOOL) continue; /* tools come with their call */
-        llm_message *last = &a->msgs[a->nmsgs - 1];
+        llm_message *last = &a->msgs.items[a->msgs.n - 1];
         if (m->role == LLM_USER && last->role == LLM_USER) { /* left by a crash: say both as one */
             buf both = {0};
             buf_printf(&both, "%s\n\n%s", last->content ? last->content : "",
@@ -574,7 +577,7 @@ void agent_restore(agent *a, const llm_message *msgs, size_t n, const char *summ
         i = end - 1;
     }
     /* a question that never got its answer: the next one replaces it */
-    if (a->nmsgs > 1 && a->msgs[a->nmsgs - 1].role == LLM_USER) pop(a);
+    if (a->msgs.n > 1 && a->msgs.items[a->msgs.n - 1].role == LLM_USER) pop(a);
     a->context = 0;
 }
 
@@ -584,9 +587,9 @@ void agent_reset(agent *a) {
     free(a->summary);
     a->summary = NULL;
     set_system(a);
-    for (size_t i = 0; i < a->ngrants; i++)
-        free(a->grants[i]);
-    a->ngrants = 0;
+    for (size_t i = 0; i < a->grants.n; i++)
+        free(a->grants.items[i]);
+    a->grants.n = 0;
     a->context = 0;
 }
 
@@ -614,8 +617,8 @@ bool agent_asking(const agent *a) {
 }
 
 bool agent_granted(const agent *a, str key) {
-    for (size_t i = 0; i < a->ngrants; i++)
-        if (str_eq(str_from(a->grants[i]), key)) return true;
+    for (size_t i = 0; i < a->grants.n; i++)
+        if (str_eq(str_from(a->grants.items[i]), key)) return true;
     return false;
 }
 
@@ -637,7 +640,7 @@ static bool in_git_repo(const char *cwd) {
 
 void agent_default_prompt(const char *cwd, buf *out) {
     struct utsname u;
-    char os[200] = "unknown";
+    char os[800] = "unknown";
     if (uname(&u) == 0) snprintf(os, sizeof(os), "%s %s (%s)", u.sysname, u.release, u.machine);
     char date[32];
     time_t now = time(NULL);

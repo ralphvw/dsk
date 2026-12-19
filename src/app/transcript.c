@@ -31,29 +31,28 @@ static void entry_free(entry *e) {
 }
 
 void transcript_free(transcript *t) {
-    for (size_t i = 0; i < t->n; i++)
-        entry_free(&t->entries[i]);
-    free(t->entries);
-    free(t->rows);
+    for (size_t i = 0; i < t->entries.n; i++)
+        entry_free(&t->entries.items[i]);
+    entry_vec_free(&t->entries);
+    row_vec_free(&t->rows);
     arena_free(&t->frame);
     buf_free(&t->sel.text);
     screen_free(&t->scratch);
 }
 
 entry *transcript_add(transcript *t, entry_kind kind, str text, uint64_t now) {
-    ARRAY_GROW(t->entries, t->cap, t->n + 1);
-    entry *e = &t->entries[t->n++];
+    entry *e = entry_vec_add(&t->entries);
     *e = (entry){.kind = kind, .born = now};
     buf_append_str(&e->text, text);
     return e;
 }
 
 void transcript_drop_last(transcript *t) {
-    if (t->n) entry_free(&t->entries[--t->n]);
+    if (t->entries.n) entry_free(&t->entries.items[--t->entries.n]);
 }
 
 void transcript_clear(transcript *t) {
-    while (t->n)
+    while (t->entries.n)
         transcript_drop_last(t);
     t->scroll = 0;
     t->ask.active = false;
@@ -97,9 +96,8 @@ static str frame_printf(transcript *t, const char *fmt, ...) {
 }
 
 static row *add_row(transcript *t, row r) {
-    ARRAY_GROW(t->rows, t->caprows, t->nrows + 1);
-    t->rows[t->nrows] = r;
-    return &t->rows[t->nrows++];
+    row_vec_push(&t->rows, r);
+    return &t->rows.items[t->rows.n - 1];
 }
 
 typedef struct {
@@ -119,21 +117,21 @@ static void add_wrapped(transcript *t, str text, style st, int x, int width) {
 }
 
 static void layout_reasoning(transcript *t, const entry *e, int x, int width, style st) {
-    size_t first = t->nrows;
+    size_t first = t->rows.n;
     add_wrapped(t, buf_str(&e->reasoning), st, x, width);
     /* keep only the newest few rows: a window onto the thinking, not a wall */
-    size_t n = t->nrows - first;
+    size_t n = t->rows.n - first;
     if (n > REASONING_LINES) {
-        memmove(&t->rows[first], &t->rows[t->nrows - REASONING_LINES],
+        memmove(&t->rows.items[first], &t->rows.items[t->rows.n - REASONING_LINES],
                 REASONING_LINES * sizeof(row));
-        t->nrows = first + REASONING_LINES;
+        t->rows.n = first + REASONING_LINES;
     }
 }
 
 /* Lay out an answer's markdown, or a tool's block, reusing the last layout when it still fits. */
 static const rdoc *entry_doc(entry *e, int width) {
     size_t len = e->kind == ENTRY_TOOL ? e->detail.len : e->text.len;
-    if (e->md_len != len || e->md_width != width || !e->md.nlines) {
+    if (e->md_len != len || e->md_width != width || !e->md.lines.n) {
         if (e->kind == ENTRY_TOOL)
             md_render_code(buf_str(&e->detail), str_from(e->lang), width, &e->md);
         else
@@ -145,7 +143,7 @@ static const rdoc *entry_doc(entry *e, int width) {
 }
 
 static void add_doc(transcript *t, const rdoc *doc, int x) {
-    for (size_t i = 0; i < doc->nlines; i++)
+    for (size_t i = 0; i < doc->lines.n; i++)
         add_row(t, (row){.kind = LINE_RICH, .doc = doc, .line = (uint32_t)i, .x = x});
 }
 
@@ -170,7 +168,7 @@ static void layout_assistant(transcript *t, entry *e, int x, int width) {
         if (e->reasoning.len) add_row(t, (row){.text = S(""), .x = x});
         const rdoc *doc = entry_doc(e, width);
         add_doc(t, doc, x);
-        if (e->live && doc->nlines) t->rows[t->nrows - 1].cursor = true;
+        if (e->live && doc->lines.n) t->rows.items[t->rows.n - 1].cursor = true;
     }
     if (e->interrupted) add_row(t, (row){.text = S("interrupted"), .st = dim, .x = x});
     if (!e->live && e->status[0]) add_row(t, (row){.text = str_from(e->status), .st = dim, .x = x});
@@ -204,16 +202,16 @@ static void layout_tool(transcript *t, entry *e, size_t index, int x, int width)
 }
 
 static void layout_entry(transcript *t, size_t index, int width, uint64_t now) {
-    entry *e = &t->entries[index];
+    entry *e = &t->entries.items[index];
     double k = ease_out_cubic(anim_progress(now, e->born, FADE_IN_MS));
     int x = UI_MARGIN + 2;
     switch (e->kind) {
     case ENTRY_USER: {
-        size_t first = t->nrows;
+        size_t first = t->rows.n;
         add_wrapped(t, buf_str(&e->text), STYLE_FG(color_mix(THEME_FAINT, THEME_TEXT, k)), x,
                     width);
-        t->rows[first].mark = S("›");
-        t->rows[first].mark_st = STYLE_FG(color_mix(THEME_FAINT, THEME_TERTIARY, k));
+        t->rows.items[first].mark = S("›");
+        t->rows.items[first].mark_st = STYLE_FG(color_mix(THEME_FAINT, THEME_TERTIARY, k));
         break;
     }
     case ENTRY_ASSISTANT: layout_assistant(t, e, x, width); break;
@@ -333,11 +331,11 @@ static void draw_row(transcript *t, screen *s, const row *r, int y, uint64_t now
 /* ---- selection ------------------------------------------------------------- */
 
 static int row_at(const transcript *t, int y) {
-    return CLAMP(t->first + y, 0, MAX((int)t->nrows - 1, 0));
+    return CLAMP(t->first + y, 0, MAX((int)t->rows.n - 1, 0));
 }
 
 void transcript_select(transcript *t, int x, int y, sel_unit unit) {
-    if (!t->nrows) return;
+    if (!t->rows.n) return;
     t->sel.on = true;
     t->sel.unit = unit;
     t->sel.anchor_row = t->sel.head_row = row_at(t, y);
@@ -381,7 +379,7 @@ static const screen *scratch_row(transcript *t, int i, int cols, uint64_t now) {
         screen_init(&t->scratch, cols, 1, true);
     }
     screen_clear(&t->scratch);
-    draw_row(t, &t->scratch, &t->rows[i], 0, now);
+    draw_row(t, &t->scratch, &t->rows.items[i], 0, now);
     return &t->scratch;
 }
 
@@ -394,7 +392,7 @@ static span sel_span(transcript *t, int cols, uint64_t now) {
     span p = {s->anchor_row, s->anchor_col, s->head_row, s->head_col};
     if (p.r0 > p.r1 || (p.r0 == p.r1 && p.c0 > p.c1))
         p = (span){s->head_row, s->head_col, s->anchor_row, s->anchor_col};
-    int last = (int)t->nrows - 1;
+    int last = (int)t->rows.n - 1;
     p.r0 = CLAMP(p.r0, 0, last);
     p.r1 = CLAMP(p.r1, 0, last);
     if (s->unit == SEL_LINE) {
@@ -481,12 +479,12 @@ int transcript_draw(transcript *t, screen *s, int height, uint64_t now) {
     t->width = width;
     if (t->sel.on && t->sel.width != width) transcript_select_clear(t); /* rows moved */
     arena_reset(&t->frame);
-    t->nrows = 0;
-    for (size_t i = 0; i < t->n; i++) {
+    t->rows.n = 0;
+    for (size_t i = 0; i < t->entries.n; i++) {
         if (i) add_row(t, (row){.text = S("")});
         layout_entry(t, i, width, now);
     }
-    int total = (int)t->nrows;
+    int total = (int)t->rows.n;
     if (t->scroll > 0 && t->total > 0 && total > t->total) t->scroll += total - t->total;
     t->total = total;
     t->scroll = CLAMP(t->scroll, 0, MAX(0, total - height));
@@ -495,7 +493,7 @@ int transcript_draw(transcript *t, screen *s, int height, uint64_t now) {
     t->first = first;
     t->height = height;
     for (int i = MAX(first, 0); i < last; i++)
-        draw_row(t, s, &t->rows[i], i - first, now);
+        draw_row(t, s, &t->rows.items[i], i - first, now);
     if (transcript_selecting(t) && total) {
         span p = sel_span(t, s->cols, now);
         for (int i = MAX(p.r0, MAX(first, 0)); i <= MIN(p.r1, last - 1); i++)
@@ -509,5 +507,5 @@ int transcript_draw(transcript *t, screen *s, int height, uint64_t now) {
 }
 
 bool transcript_fading(const transcript *t, uint64_t now) {
-    return t->n && now < t->entries[t->n - 1].born + FADE_IN_MS;
+    return t->entries.n && now < t->entries.items[t->entries.n - 1].born + FADE_IN_MS;
 }

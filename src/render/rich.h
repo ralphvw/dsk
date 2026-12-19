@@ -1,6 +1,7 @@
 #ifndef DSK_RENDER_RICH_H
 #define DSK_RENDER_RICH_H
 
+#include "core/vec.h"
 #include "ui/screen.h"
 
 /*
@@ -16,12 +17,13 @@ typedef struct {
     uint32_t first, count; /* range in rdoc.spans */
 } rline;
 
+VEC_DECLARE(rspan_vec, rspan);
+VEC_DECLARE(rline_vec, rline);
+
 typedef struct {
     buf text;
-    rspan *spans;
-    size_t nspans, capspans;
-    rline *lines;
-    size_t nlines, caplines;
+    rspan_vec spans;
+    rline_vec lines;
 } rdoc;
 
 void rdoc_free(rdoc *d);

@@ -16,7 +16,7 @@ int main(int argc, char **argv) {
     md_render(buf_str(&in), width, &doc);
     screen s;
     buf out = {0};
-    for (size_t i = 0; i < doc.nlines; i++) {
+    for (size_t i = 0; i < doc.lines.n; i++) {
         if (plain) {
             rdoc_line_text(&doc, i, &out);
             printf("%s\n", out.data ? out.data : "");

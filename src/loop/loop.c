@@ -1,5 +1,7 @@
 #include "loop/loop.h"
 
+#include "core/vec.h"
+
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -16,22 +18,25 @@
 
 #define MAX_SIGNAL 64
 
-struct watch {
+typedef struct watch {
     int fd;
     int events;
     loop_io_fn fn;
     void *ud;
     bool live;
-};
+} watch;
 
-struct timer {
+typedef struct timer {
     loop_timer_id id;
     uint64_t due;
     uint64_t interval;
     loop_timer_fn fn;
     void *ud;
     bool live;
-};
+} timer;
+
+VEC_DECLARE(watch_vec, watch);
+VEC_DECLARE(timer_vec, timer);
 
 struct sig_handler {
     loop_signal_fn fn;
@@ -39,10 +44,8 @@ struct sig_handler {
 };
 
 struct loop {
-    struct watch *watches;
-    size_t nwatches, capwatches;
-    struct timer *timers;
-    size_t ntimers, captimers;
+    watch_vec watches;
+    timer_vec timers;
     loop_timer_id next_id;
     struct sig_handler signals[MAX_SIGNAL];
     int sigpipe[2];
@@ -73,41 +76,40 @@ void loop_free(loop *l) {
         close(l->sigpipe[0]);
         close(l->sigpipe[1]);
     }
-    free(l->watches);
-    free(l->timers);
+    watch_vec_free(&l->watches);
+    timer_vec_free(&l->timers);
     free(l);
 }
 
 void loop_watch(loop *l, int fd, int events, loop_io_fn fn, void *ud) {
     if (fd < 0 || fd >= FD_SETSIZE) die("loop: fd %d out of range", fd);
-    for (size_t i = 0; i < l->nwatches; i++) {
-        struct watch *w = &l->watches[i];
+    for (size_t i = 0; i < l->watches.n; i++) {
+        watch *w = &l->watches.items[i];
         if (w->live && w->fd == fd) {
-            *w = (struct watch){fd, events, fn, ud, true};
+            *w = (watch){fd, events, fn, ud, true};
             return;
         }
     }
-    ARRAY_GROW(l->watches, l->capwatches, l->nwatches + 1);
-    l->watches[l->nwatches++] = (struct watch){fd, events, fn, ud, true};
+    watch_vec_push(&l->watches, (watch){fd, events, fn, ud, true});
 }
 
 void loop_unwatch(loop *l, int fd) {
-    for (size_t i = 0; i < l->nwatches; i++)
-        if (l->watches[i].live && l->watches[i].fd == fd) l->watches[i].live = false;
+    for (size_t i = 0; i < l->watches.n; i++)
+        if (l->watches.items[i].live && l->watches.items[i].fd == fd)
+            l->watches.items[i].live = false;
 }
 
 loop_timer_id loop_timer(loop *l, uint64_t delay_ms, uint64_t interval_ms, loop_timer_fn fn,
                          void *ud) {
-    ARRAY_GROW(l->timers, l->captimers, l->ntimers + 1);
     loop_timer_id id = l->next_id++;
-    l->timers[l->ntimers++] = (struct timer){id, loop_now() + delay_ms, interval_ms, fn, ud, true};
+    timer_vec_push(&l->timers, (timer){id, loop_now() + delay_ms, interval_ms, fn, ud, true});
     return id;
 }
 
 void loop_cancel(loop *l, loop_timer_id id) {
     if (!id) return;
-    for (size_t i = 0; i < l->ntimers; i++)
-        if (l->timers[i].id == id) l->timers[i].live = false;
+    for (size_t i = 0; i < l->timers.n; i++)
+        if (l->timers.items[i].id == id) l->timers.items[i].live = false;
 }
 
 static void on_signal_async(int signo) {
@@ -155,20 +157,20 @@ void loop_on_signal(loop *l, int signo, loop_signal_fn fn, void *ud) {
 
 static void compact(loop *l) {
     size_t j = 0;
-    for (size_t i = 0; i < l->nwatches; i++)
-        if (l->watches[i].live) l->watches[j++] = l->watches[i];
-    l->nwatches = j;
+    for (size_t i = 0; i < l->watches.n; i++)
+        if (l->watches.items[i].live) l->watches.items[j++] = l->watches.items[i];
+    l->watches.n = j;
     j = 0;
-    for (size_t i = 0; i < l->ntimers; i++)
-        if (l->timers[i].live) l->timers[j++] = l->timers[i];
-    l->ntimers = j;
+    for (size_t i = 0; i < l->timers.n; i++)
+        if (l->timers.items[i].live) l->timers.items[j++] = l->timers.items[i];
+    l->timers.n = j;
 }
 
 static void run_timers(loop *l) {
     uint64_t now = loop_now();
-    size_t n = l->ntimers; /* timers added by callbacks wait for the next pass */
+    size_t n = l->timers.n; /* timers added by callbacks wait for the next pass */
     for (size_t i = 0; i < n && l->running; i++) {
-        struct timer *t = &l->timers[i];
+        timer *t = &l->timers.items[i];
         if (!t->live || t->due > now) continue;
         loop_timer_fn fn = t->fn;
         void *ud = t->ud;
@@ -193,8 +195,8 @@ void loop_run(loop *l) {
         FD_ZERO(&rd);
         FD_ZERO(&wr);
         int maxfd = -1;
-        for (size_t i = 0; i < l->nwatches; i++) {
-            struct watch *w = &l->watches[i];
+        for (size_t i = 0; i < l->watches.n; i++) {
+            watch *w = &l->watches.items[i];
             if (!w->live) continue;
             if (w->events & LOOP_READ) FD_SET(w->fd, &rd);
             if (w->events & LOOP_WRITE) FD_SET(w->fd, &wr);
@@ -203,8 +205,9 @@ void loop_run(loop *l) {
 
         struct timeval tv, *tvp = NULL;
         uint64_t now = loop_now(), next = UINT64_MAX;
-        for (size_t i = 0; i < l->ntimers; i++)
-            if (l->timers[i].live && l->timers[i].due < next) next = l->timers[i].due;
+        for (size_t i = 0; i < l->timers.n; i++)
+            if (l->timers.items[i].live && l->timers.items[i].due < next)
+                next = l->timers.items[i].due;
         if (next != UINT64_MAX) {
             uint64_t wait = next > now ? next - now : 0;
             tv.tv_sec = (time_t)(wait / 1000);
@@ -218,9 +221,9 @@ void loop_run(loop *l) {
             if (errno == EINTR) continue;
             die("select: %s", strerror(errno));
         }
-        size_t n = l->nwatches;
+        size_t n = l->watches.n;
         for (size_t i = 0; i < n && rc > 0 && l->running; i++) {
-            struct watch w = l->watches[i];
+            watch w = l->watches.items[i];
             if (!w.live) continue;
             int ev = 0;
             if (FD_ISSET(w.fd, &rd)) ev |= LOOP_READ;

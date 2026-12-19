@@ -4,11 +4,12 @@
 #include "test.h"
 
 #include <dirent.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-static char home[256], project[256];
+static char home[PATH_MAX + 32], project[PATH_MAX + 32];
 
 static size_t files_in(const char *dir) {
     DIR *d = opendir(dir);
@@ -145,7 +146,7 @@ static void lists_and_finds(void) {
     UNUSED(first);
 
     /* another folder has its own */
-    char other[300];
+    char other[PATH_MAX + 64];
     snprintf(other, sizeof(other), "%s/elsewhere", home);
     mkdir(other, 0700);
     CHECK_EQ(session_list(other, &list), 0);
@@ -245,7 +246,7 @@ static void restores_a_conversation(void) {
 }
 
 static void rm_rf(const char *path) {
-    char cmd[600];
+    char cmd[PATH_MAX + 128];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", path);
     if (system(cmd) != 0) fprintf(stderr, "couldn't clean up %s\n", path);
 }
@@ -254,7 +255,7 @@ int main(void) {
     char tmpl[] = "/tmp/dsk-session-XXXXXX";
     char *dir = mkdtemp(tmpl);
     if (!dir) return 1;
-    char real[256];
+    char real[PATH_MAX];
     if (!realpath(dir, real)) return 1;
     snprintf(home, sizeof(home), "%s/home", real);
     snprintf(project, sizeof(project), "%s/project", real);

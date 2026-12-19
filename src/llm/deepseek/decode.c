@@ -56,10 +56,9 @@ static void read_tool_calls(ds_decoder *d, yyjson_val *calls) {
         yyjson_val *jidx = yyjson_obj_get(tc, "index");
         int64_t idx = yyjson_is_int(jidx) ? yyjson_get_sint(jidx) : (int64_t)i;
         if (idx < 0 || idx >= MAX_TOOL_CALLS) continue;
-        ARRAY_GROW(d->calls, d->capcalls, (size_t)idx + 1);
-        while (d->ncalls <= (size_t)idx)
-            d->calls[d->ncalls++] = (ds_call_acc){0};
-        ds_call_acc *acc = &d->calls[idx];
+        while (d->calls.n <= (size_t)idx)
+            ds_call_vec_add(&d->calls);
+        ds_call_acc *acc = &d->calls.items[idx];
         buf_append_str(&acc->id, json_str(yyjson_obj_get(tc, "id")));
         yyjson_val *fn = yyjson_obj_get(tc, "function");
         buf_append_str(&acc->name, json_str(yyjson_obj_get(fn, "name")));
@@ -135,12 +134,12 @@ void ds_decoder_free(ds_decoder *d) {
     sse_free(&d->sse);
     buf_free(&d->content);
     buf_free(&d->reasoning);
-    for (size_t i = 0; i < d->ncalls; i++) {
-        buf_free(&d->calls[i].id);
-        buf_free(&d->calls[i].name);
-        buf_free(&d->calls[i].args);
+    for (size_t i = 0; i < d->calls.n; i++) {
+        buf_free(&d->calls.items[i].id);
+        buf_free(&d->calls.items[i].name);
+        buf_free(&d->calls.items[i].args);
     }
-    free(d->calls);
+    ds_call_vec_free(&d->calls);
     llm_message_free(&d->message);
 }
 
@@ -166,13 +165,13 @@ void ds_decoder_finish(ds_decoder *d) {
     m->role = LLM_ASSISTANT;
     m->content = take(&d->content);
     m->reasoning = take(&d->reasoning);
-    if (d->ncalls) {
-        m->tool_calls = xcalloc(d->ncalls, sizeof(llm_tool_call));
-        for (size_t i = 0; i < d->ncalls; i++) {
+    if (d->calls.n) {
+        m->tool_calls = xcalloc(d->calls.n, sizeof(llm_tool_call));
+        for (size_t i = 0; i < d->calls.n; i++) {
             m->tool_calls[m->ntool_calls++] = (llm_tool_call){
-                .id = take(&d->calls[i].id),
-                .name = take(&d->calls[i].name),
-                .arguments = take(&d->calls[i].args),
+                .id = take(&d->calls.items[i].id),
+                .name = take(&d->calls.items[i].name),
+                .arguments = take(&d->calls.items[i].args),
             };
         }
     }

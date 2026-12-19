@@ -1,6 +1,8 @@
 #include "tools/diff.h"
 #include "tools/internal.h"
 
+#include "core/vec.h"
+
 #include <dirent.h>
 #include <errno.h>
 #include <regex.h>
@@ -161,16 +163,17 @@ static bool skip_dir(const char *name) {
 
 typedef bool (*walk_fn)(const char *abs, const char *rel, const struct stat *st, void *ud);
 
+VEC_DECLARE(buf_vec, buf);
+
 /* Visit every regular file under `root`, depth first, without following directory links. */
 static void walk(const char *root, walk_fn fn, void *ud) {
-    buf *stack = NULL; /* relative directory paths still to visit */
-    size_t n = 0, cap = 0, seen = 0;
-    ARRAY_GROW(stack, cap, 1);
-    stack[n++] = (buf){0};
+    buf_vec stack = {0}; /* relative directory paths still to visit */
+    size_t seen = 0;
+    buf_vec_push(&stack, (buf){0});
     buf abs = {0}, rel = {0};
     bool stop = false;
-    while (n && !stop) {
-        buf dir = stack[--n];
+    while (stack.n && !stop) {
+        buf dir = stack.items[--stack.n];
         buf_clear(&abs);
         buf_puts(&abs, root);
         if (dir.len) buf_printf(&abs, "/%s", dir.data);
@@ -192,9 +195,9 @@ static void walk(const char *root, walk_fn fn, void *ud) {
                 if (lstat(full.data, &st) == 0) {
                     if (S_ISDIR(st.st_mode)) {
                         if (!skip_dir(de->d_name)) {
-                            ARRAY_GROW(stack, cap, n + 1);
-                            stack[n] = (buf){0};
-                            buf_append_str(&stack[n++], buf_str(&rel));
+                            buf next = {0};
+                            buf_append_str(&next, buf_str(&rel));
+                            buf_vec_push(&stack, next);
                         }
                     } else if (S_ISREG(st.st_mode) ||
                                (S_ISLNK(st.st_mode) && stat(full.data, &st) == 0 &&
@@ -208,9 +211,9 @@ static void walk(const char *root, walk_fn fn, void *ud) {
         }
         buf_free(&dir);
     }
-    while (n)
-        buf_free(&stack[--n]);
-    free(stack);
+    while (stack.n)
+        buf_free(&stack.items[--stack.n]);
+    buf_vec_free(&stack);
     buf_free(&abs);
     buf_free(&rel);
 }
@@ -430,22 +433,10 @@ const tool_def TOOL_WRITE_FILE = {
     .free_state = change_free,
 };
 
-/* memmem, which not every libc declares by default. */
-static const char *find_bytes(const char *hay, size_t n, str needle) {
-    if (!needle.n || needle.n > n) return NULL;
-    const char *end = hay + n - needle.n;
-    for (const char *p = hay; p <= end; p++) {
-        p = memchr(p, needle.p[0], (size_t)(end - p) + 1);
-        if (!p) return NULL;
-        if (!memcmp(p, needle.p, needle.n)) return p;
-    }
-    return NULL;
-}
-
 static size_t count_occurrences(str hay, str needle) {
     size_t n = 0;
     for (size_t i = 0; needle.n && i + needle.n <= hay.n;) {
-        const char *hit = find_bytes(hay.p + i, hay.n - i, needle);
+        const char *hit = str_find(str_make(hay.p + i, hay.n - i), needle);
         if (!hit) break;
         n++;
         i = (size_t)(hit - hay.p) + needle.n;
@@ -456,7 +447,7 @@ static size_t count_occurrences(str hay, str needle) {
 static void replace_all(str hay, str old, str with, bool all, buf *out) {
     size_t i = 0;
     while (i <= hay.n) {
-        const char *hit = find_bytes(hay.p + i, hay.n - i, old);
+        const char *hit = str_find(str_make(hay.p + i, hay.n - i), old);
         if (!hit) break;
         size_t at = (size_t)(hit - hay.p);
         buf_append(out, hay.p + i, at - i);
@@ -580,17 +571,17 @@ typedef struct {
     long long mtime;
 } found;
 
+VEC_DECLARE(found_vec, found);
+
 typedef struct {
     const search_base *b;
-    found *items;
-    size_t n, cap;
+    found_vec items;
 } glob_ctx;
 
 static bool glob_visit(const char *abs, const char *rel, const struct stat *st, void *ud) {
     UNUSED(abs);
     glob_ctx *g = ud;
     if (!glob_match(g->b->pattern, rel)) return true;
-    ARRAY_GROW(g->items, g->cap, g->n + 1);
     buf shown = {0};
     join_shown(&shown, g->b->shown_base, rel);
 #ifdef __APPLE__
@@ -598,7 +589,7 @@ static bool glob_visit(const char *abs, const char *rel, const struct stat *st, 
 #else
     long long mt = (long long)st->st_mtim.tv_sec;
 #endif
-    g->items[g->n++] = (found){shown.data, mt};
+    found_vec_push(&g->items, (found){shown.data, mt});
     return true;
 }
 
@@ -615,19 +606,19 @@ static void glob_run(tool_job *job) {
         tool_fail(job, "%s isn't a directory.", b->shown_base);
         return;
     }
-    glob_ctx g = {b, NULL, 0, 0};
+    glob_ctx g = {.b = b};
     walk(b->base, glob_visit, &g);
-    qsort(g.items, g.n, sizeof(found), by_recent);
+    if (g.items.n) qsort(g.items.items, g.items.n, sizeof(found), by_recent);
     buf *out = &job->result.output;
-    for (size_t i = 0; i < g.n && i < GLOB_MAX_RESULTS; i++)
-        buf_printf(out, "%s\n", g.items[i].path);
-    if (g.n > GLOB_MAX_RESULTS)
-        buf_printf(out, "(%zu more not shown; narrow the pattern)\n", g.n - GLOB_MAX_RESULTS);
-    if (!g.n) buf_printf(out, "No files match %s.", b->pattern);
-    buf_printf(&job->result.summary, "%zu file%s", g.n, g.n == 1 ? "" : "s");
-    for (size_t i = 0; i < g.n; i++)
-        free(g.items[i].path);
-    free(g.items);
+    for (size_t i = 0; i < g.items.n && i < GLOB_MAX_RESULTS; i++)
+        buf_printf(out, "%s\n", g.items.items[i].path);
+    if (g.items.n > GLOB_MAX_RESULTS)
+        buf_printf(out, "(%zu more not shown; narrow the pattern)\n", g.items.n - GLOB_MAX_RESULTS);
+    if (!g.items.n) buf_printf(out, "No files match %s.", b->pattern);
+    buf_printf(&job->result.summary, "%zu file%s", g.items.n, g.items.n == 1 ? "" : "s");
+    for (size_t i = 0; i < g.items.n; i++)
+        free(g.items.items[i].path);
+    found_vec_free(&g.items);
 }
 
 const tool_def TOOL_GLOB = {

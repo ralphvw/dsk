@@ -88,6 +88,9 @@ typedef struct {
     int choice;     /* LINE_CHOICE */
 } row;
 
+VEC_DECLARE(entry_vec, entry);
+VEC_DECLARE(row_vec, row);
+
 /* Text selected with the mouse, by laid-out row and screen column. */
 typedef enum { SEL_CHAR, SEL_WORD, SEL_LINE } sel_unit;
 
@@ -102,10 +105,8 @@ typedef struct {
 } selection;
 
 typedef struct {
-    entry *entries;
-    size_t n, cap;
-    row *rows;
-    size_t nrows, caprows;
+    entry_vec entries;
+    row_vec rows;
     int scroll; /* rows up from the bottom */
     int total;  /* rows at the last draw: while scrolled up, new ones don't move the view */
     int page;   /* visible height, for paging */

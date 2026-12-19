@@ -12,39 +12,36 @@ void picker_init(picker *p, int max_rows) {
 }
 
 void picker_free(picker *p) {
-    free(p->items);
+    pick_vec_free(&p->items);
     memset(p, 0, sizeof(*p));
 }
 
 void picker_clear(picker *p) {
-    p->n = 0;
+    p->items.n = 0;
     p->choice = p->top = 0;
     p->title[0] = '\0';
 }
 
 pick_item *picker_add(picker *p) {
-    ARRAY_GROW(p->items, p->cap, p->n + 1);
-    pick_item *it = &p->items[p->n++];
-    memset(it, 0, sizeof(*it));
-    return it;
+    return pick_vec_add(&p->items);
 }
 
 void picker_move(picker *p, int delta) {
-    if (!p->n) return;
-    int n = (int)p->n;
+    if (!p->items.n) return;
+    int n = (int)p->items.n;
     p->choice = ((p->choice + delta) % n + n) % n;
 }
 
 const pick_item *picker_selected(const picker *p) {
-    return p->n ? &p->items[CLAMP(p->choice, 0, (int)p->n - 1)] : NULL;
+    return p->items.n ? &p->items.items[CLAMP(p->choice, 0, (int)p->items.n - 1)] : NULL;
 }
 
 static int visible(const picker *p) {
-    return MIN((int)p->n, p->max_rows);
+    return MIN((int)p->items.n, p->max_rows);
 }
 
 int picker_height(const picker *p) {
-    if (!p->n) return 0;
+    if (!p->items.n) return 0;
     return visible(p) + (p->title[0] ? 1 : 0);
 }
 
@@ -57,7 +54,7 @@ static int fitted(screen *s, int x, int y, str text, style st, int max_x) {
 }
 
 void picker_draw(picker *p, screen *s, int y, int x, int max_x) {
-    if (!p->n) return;
+    if (!p->items.n) return;
     style dim = STYLE_FG(THEME_TERTIARY);
     if (p->title[0]) fitted(s, x, y++, str_from(p->title), dim, max_x);
     int rows = visible(p);
@@ -66,15 +63,15 @@ void picker_draw(picker *p, screen *s, int y, int x, int max_x) {
 
     /* the labels make a column, so the descriptions line up after them */
     int col = 0;
-    for (size_t i = 0; i < p->n; i++) {
-        int w = utf8_width(str_from(p->items[i].label));
-        if (p->items[i].hint[0]) w += 1 + utf8_width(str_from(p->items[i].hint));
+    for (size_t i = 0; i < p->items.n; i++) {
+        int w = utf8_width(str_from(p->items.items[i].label));
+        if (p->items.items[i].hint[0]) w += 1 + utf8_width(str_from(p->items.items[i].hint));
         col = MAX(col, w);
     }
     col = MIN(col, (max_x - x) / 2);
 
     for (int r = 0; r < rows; r++) {
-        const pick_item *it = &p->items[p->top + r];
+        const pick_item *it = &p->items.items[p->top + r];
         bool on = p->top + r == p->choice;
         int yy = y + r;
         if (on) screen_put(s, x, yy, S("›"), 1, (style){THEME_ACCENT, COLOR_DEFAULT, ATTR_BOLD});
@@ -94,5 +91,5 @@ void picker_draw(picker *p, screen *s, int y, int x, int max_x) {
     }
     /* say when there's more than shows */
     if (p->top > 0) screen_put(s, max_x - 1, y, S("↑"), 1, dim);
-    if (p->top + rows < (int)p->n) screen_put(s, max_x - 1, y + rows - 1, S("↓"), 1, dim);
+    if (p->top + rows < (int)p->items.n) screen_put(s, max_x - 1, y + rows - 1, S("↓"), 1, dim);
 }

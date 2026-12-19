@@ -1,5 +1,6 @@
 #include "session/session.h"
 
+#include "core/vec.h"
 #include "yyjson.h"
 
 #include <dirent.h>
@@ -10,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #define VERSION     1
@@ -92,15 +94,27 @@ static void set_error(session *s, const char *what) {
     if (!s->error[0]) snprintf(s->error, sizeof(s->error), "%s: %s", what, strerror(errno));
 }
 
-static bool write_all(int fd, const char *p, size_t n) {
-    while (n) {
-        ssize_t k = write(fd, p, n);
+/* One writev so the record and its newline land together. */
+static bool write_line(int fd, const char *p, size_t n) {
+    const char nl = '\n';
+    struct iovec iov[2] = {{(void *)p, n}, {(void *)&nl, 1}};
+    int count = 2;
+    while (count > 0) {
+        ssize_t k = writev(fd, iov, count);
         if (k < 0) {
             if (errno == EINTR) continue;
             return false;
         }
-        p += k;
-        n -= (size_t)k;
+        size_t done = (size_t)k;
+        while (count > 0 && done >= iov[0].iov_len) {
+            done -= iov[0].iov_len;
+            iov[0] = iov[1];
+            count--;
+        }
+        if (count > 0) {
+            iov[0].iov_base = (char *)iov[0].iov_base + done;
+            iov[0].iov_len -= done;
+        }
     }
     return true;
 }
@@ -142,12 +156,8 @@ static void write_record(session *s, yyjson_mut_doc *doc) {
     char *json = yyjson_mut_write(doc, 0, &len);
     yyjson_mut_doc_free(doc);
     if (!json) die("out of memory");
-    if (s->fd >= 0 || ensure_open(s)) {
-        json = realloc(json, len + 1);
-        if (!json) die("out of memory");
-        json[len] = '\n';
-        if (!write_all(s->fd, json, len + 1)) set_error(s, "couldn't save the session");
-    }
+    if (s->fd >= 0 || ensure_open(s))
+        if (!write_line(s->fd, json, len)) set_error(s, "couldn't save the session");
     free(json);
 }
 
@@ -267,9 +277,11 @@ static void each_record(str text, record_fn fn, void *ud) {
     }
 }
 
+VEC_DECLARE(llm_message_vec, llm_message);
+
 typedef struct {
     session_data *d;
-    size_t cap;
+    llm_message_vec messages;
 } loader;
 
 static void load_record(yyjson_val *rec, const char *type, void *ud) {
@@ -278,14 +290,14 @@ static void load_record(yyjson_val *rec, const char *type, void *ud) {
     if (!strcmp(type, "message")) {
         llm_message m;
         if (!parse_message(rec, &m)) return;
-        ARRAY_GROW(d->messages, l->cap, d->n + 1);
-        d->messages[d->n++] = m;
+        llm_message_vec_push(&l->messages, m);
+        d->n = l->messages.n;
     } else if (!strcmp(type, "compact")) {
         char *summary = json_dup(rec, "summary");
         if (!summary) return;
         free(d->summary);
         d->summary = summary;
-        d->context_from = d->n;
+        d->context_from = l->messages.n;
     } else if (!strcmp(type, "session") || !strcmp(type, "model")) {
         const char *model = yyjson_get_str(yyjson_obj_get(rec, "model"));
         if (model) snprintf(d->model, sizeof(d->model), "%s", model);
@@ -294,8 +306,10 @@ static void load_record(yyjson_val *rec, const char *type, void *ud) {
 
 void session_parse(str text, session_data *data) {
     memset(data, 0, sizeof(*data));
-    loader l = {data, 0};
+    loader l = {.d = data};
     each_record(text, load_record, &l);
+    data->messages = l.messages.items;
+    data->n = l.messages.n;
 }
 
 void session_data_free(session_data *d) {
@@ -498,6 +512,8 @@ static int newest_first(const void *a, const void *b) {
     return strcmp(y->id, x->id);
 }
 
+VEC_DECLARE(session_info_vec, session_info);
+
 size_t session_list(const char *cwd, session_info **out) {
     *out = NULL;
     buf dir = {0};
@@ -505,11 +521,11 @@ size_t session_list(const char *cwd, session_info **out) {
         buf_free(&dir);
         return 0;
     }
-    size_t n = 0, cap = 0;
+    session_info_vec found = {0};
     DIR *d = opendir(dir.data);
     for (struct dirent *e; d && (e = readdir(d));) {
         size_t stem;
-        if (!is_session_file(e->d_name, &stem) || stem >= sizeof((*out)->id)) continue;
+        if (!is_session_file(e->d_name, &stem) || stem >= sizeof(found.items[0].id)) continue;
         buf path = {0};
         buf_printf(&path, "%s/%s", dir.data, e->d_name);
         struct stat st;
@@ -519,18 +535,17 @@ size_t session_list(const char *cwd, session_info **out) {
             snprintf(info.id, sizeof(info.id), "%.*s", (int)stem, e->d_name);
             titler t = {&info, false};
             each_record(buf_str(&head), title_record, &t);
-            if (t.have_title) { /* a session that never got a word in isn't worth listing */
-                ARRAY_GROW(*out, cap, n + 1);
-                (*out)[n++] = info;
-            }
+            if (t.have_title) /* a session that never got a word in isn't worth listing */
+                session_info_vec_push(&found, info);
         }
         buf_free(&head);
         buf_free(&path);
     }
     if (d) closedir(d);
     buf_free(&dir);
-    if (n) qsort(*out, n, sizeof(**out), newest_first);
-    return n;
+    if (found.n) qsort(found.items, found.n, sizeof(*found.items), newest_first);
+    *out = found.items;
+    return found.n;
 }
 
 void session_age(time_t then, time_t now, char *out, size_t size) {

@@ -35,4 +35,21 @@ static inline bool str_starts_with(str s, str prefix) {
     return s.n >= prefix.n && memcmp(s.p, prefix.p, prefix.n) == 0;
 }
 
+/* Whether `s` starts with `prefix` at byte offset `at`. */
+static inline bool str_starts_at(str s, size_t at, str prefix) {
+    return at <= s.n && str_starts_with(str_sub(s, at, s.n), prefix);
+}
+
+/* First occurrence of `needle` in `hay`, or NULL. An empty needle never matches. */
+static inline const char *str_find(str hay, str needle) {
+    if (!needle.n || needle.n > hay.n) return NULL;
+    const char *end = hay.p + hay.n - needle.n;
+    for (const char *p = hay.p; p <= end; p++) {
+        p = memchr(p, needle.p[0], (size_t)(end - p) + 1);
+        if (!p) return NULL;
+        if (!memcmp(p, needle.p, needle.n)) return p;
+    }
+    return NULL;
+}
+
 #endif

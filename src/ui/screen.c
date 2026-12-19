@@ -5,7 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const cell BLANK = {.ch = " ", .len = 1, .width = 1, .st = STYLE_DEFAULT};
+static const cell BLANK = {
+    .ch = " ", .len = 1, .width = 1, .st = {COLOR_DEFAULT, COLOR_DEFAULT, 0}};
 
 static void fill(cell *cells, size_t n, cell c) {
     for (size_t i = 0; i < n; i++)
