@@ -8,6 +8,7 @@
 #include "app/suggest.h"
 #include "app/tasks.h"
 #include "app/transcript.h"
+#include "app/usage.h"
 #include "core/utf8.h"
 #include "loop/loop.h"
 #include "render/markdown.h"
@@ -78,7 +79,9 @@ typedef struct {
     size_t live; /* the entry being streamed (a reply or a compaction), or SIZE_MAX */
     size_t tool; /* the tool entry being worked on, or SIZE_MAX */
     bool have_usage;
-    double spent;      /* USD since dsk started */
+    double spent; /* USD since dsk started */
+    usage_totals usage;
+    bool balance_pending;
     bool auto_mode;    /* tool calls run without asking */
     uint64_t auto_at;  /* when it last changed, for the status line's fade */
     bool auto_told;    /* what auto mode means has been said once */
@@ -105,6 +108,7 @@ typedef struct {
 
 static void request_frame(app *a, bool fast);
 static void request_suggestion(app *a);
+static void toast(app *a, const char *text);
 static void on_esc_timeout(loop *l, void *ud);
 static void on_agent(const ag_event *ev, void *ud);
 
@@ -315,6 +319,7 @@ static bool use_model(app *a, const char *model, buf *why) {
             a->agent = agent_new(&ac, on_agent, a);
         }
         suggester_clear(&a->suggest); /* its stream belongs to the old client */
+        a->balance_pending = false;   /* and so does any pending balance fetch */
         llm_close(a->client);
         a->client = client;
         a->provider = p;
@@ -327,14 +332,12 @@ static bool use_model(app *a, const char *model, buf *why) {
 
 /* ---- agent events ---------------------------------------------------------- */
 
-static void add_cost_for(app *a, const char *model, const llm_usage *u) {
+static void record_usage(app *a, usage_kind kind, const char *model, const llm_usage *u) {
+    if (!u) return;
     a->have_usage = true;
     double cost = llm_cost(model, u, time(NULL));
+    usage_totals_add(&a->usage, kind, u, cost);
     if (cost > 0) a->spent += cost;
-}
-
-static void add_cost(app *a, const llm_usage *u) {
-    add_cost_for(a, a->model, u);
 }
 
 static const char *question_for(const tool_plan *p) {
@@ -376,7 +379,7 @@ static void request_suggestion(app *a) {
 
 static void on_suggest(void *ud, const llm_usage *usage) {
     app *a = ud;
-    if (usage) add_cost(a, usage);
+    if (usage) record_usage(a, USAGE_SUGGESTION, a->model, usage);
     request_frame(a, true);
 }
 
@@ -413,7 +416,7 @@ static void deliver_review(app *a, buf *shown, uint64_t now) {
 
 static void on_task(void *ud, const task *t, const llm_usage *usage, bool finished) {
     app *a = ud;
-    if (usage) add_cost_for(a, t->model, usage);
+    if (usage) record_usage(a, USAGE_BACKGROUND, t->model, usage);
     if (finished) {
         uint64_t now = loop_now();
         str title = t->title.len ? buf_str(&t->title) : str_from(t->name);
@@ -482,7 +485,7 @@ static void on_agent(const ag_event *ev, void *ud) {
                      ceil((double)ev->delay_ms / 1000.0), ev->attempt, ev->max_attempts);
         break;
     case AG_STEP_DONE:
-        if (ev->usage) add_cost(a, ev->usage);
+        if (ev->usage) record_usage(a, USAGE_CHAT, a->model, ev->usage);
         save(a);
         if (!e) break;
         e->live = false;
@@ -551,7 +554,7 @@ static void on_agent(const ag_event *ev, void *ud) {
         leave_splash(a);
         break;
     case AG_COMPACTED: {
-        if (ev->usage) add_cost(a, ev->usage);
+        if (ev->usage) record_usage(a, USAGE_CHAT, a->model, ev->usage);
         if (a->session) session_compacted(a->session, agent_summary(a->agent), history_len(a));
         if (!e) break;
         char before[32], after[32];
@@ -614,6 +617,56 @@ static void on_agent(const ag_event *ev, void *ud) {
 }
 
 /* ---- commands ------------------------------------------------------------------ */
+
+static void append_usage_report(app *a, const llm_balance *balance, str unavailable) {
+    buf md = {0}, report = {0};
+    usage_balance_section(balance, unavailable, &md);
+    buf_putc(&md, '\n');
+    long context = a->agent ? agent_context(a->agent) : 0;
+    const llm_model *info = llm_model_find(a->model);
+    usage_report(&a->usage, a->model, context, info ? info->context : 0, &report);
+    buf_append_str(&md, buf_str(&report));
+    note(a, ENTRY_INFO, buf_str(&md));
+    buf_free(&report);
+    buf_free(&md);
+    request_frame(a, true);
+}
+
+static void on_balance(const llm_balance *balance, str err, void *ud) {
+    app *a = ud;
+    if (!a->balance_pending) return;
+    a->balance_pending = false;
+    buf why = {0};
+    if (!balance)
+        buf_printf(&why, "Couldn't fetch balance: %.*s", (int)err.n,
+                   err.p ? err.p : "unknown error");
+    append_usage_report(a, balance, buf_str(&why));
+    buf_free(&why);
+}
+
+static void show_usage(app *a) {
+    if (a->balance_pending) {
+        toast(a, "Fetching balance…");
+        return;
+    }
+    if (a->provider && a->provider->balance && a->client) {
+        a->balance_pending = true;
+        toast(a, "Fetching balance…");
+        if (a->provider->balance(a->client, on_balance, a)) {
+            request_frame(a, true);
+            return;
+        }
+        a->balance_pending = false;
+    }
+    str why = S("Account balance isn't available for this provider.");
+    if (!a->provider)
+        why = S("No model provider is configured.");
+    else if (!a->provider->balance)
+        why = S("This provider doesn't expose an account balance.");
+    else if (!a->client)
+        why = S("Set the API key to fetch the account balance.");
+    append_usage_report(a, NULL, why);
+}
 
 static void show_help(app *a) {
     buf md = {0};
@@ -931,8 +984,8 @@ static void run_command(app *a, const command *cmd, str name, str args) {
         notef(a, ENTRY_NOTE, "There's no /%.*s. Type / to see the commands.", (int)name.n, name.p);
         return;
     }
-    bool needs_quiet =
-        cmd->id != CMD_HELP && cmd->id != CMD_AUTO && cmd->id != CMD_COPY && cmd->id != CMD_QUIT;
+    bool needs_quiet = cmd->id != CMD_HELP && cmd->id != CMD_USAGE && cmd->id != CMD_AUTO &&
+                       cmd->id != CMD_COPY && cmd->id != CMD_QUIT;
     if (needs_quiet && busy(a)) {
         note(a, ENTRY_NOTE, S("dsk is still working. Press esc to stop it first."));
         return;
@@ -941,6 +994,7 @@ static void run_command(app *a, const command *cmd, str name, str args) {
     snprintf(arg, sizeof(arg), "%.*s", (int)MIN(args.n, sizeof(arg) - 1), args.p);
     switch (cmd->id) {
     case CMD_HELP: show_help(a); break;
+    case CMD_USAGE: show_usage(a); break;
     case CMD_NEW: new_conversation(a); break;
     case CMD_RESUME:
         if (arg[0])

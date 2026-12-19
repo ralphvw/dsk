@@ -6,11 +6,23 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MAX_ERROR_BODY (64u * 1024u)
-#define MAX_RETRY_WAIT 60000u
+#define MAX_ERROR_BODY   (64u * 1024u)
+#define MAX_BALANCE_BODY (64u * 1024u)
+#define MAX_RETRY_WAIT   60000u
 
 typedef struct ds_client ds_client;
 typedef struct ds_stream ds_stream;
+typedef struct ds_balance_req ds_balance_req;
+
+struct ds_balance_req {
+    ds_client *client;
+    llm_balance_fn fn;
+    void *ud;
+    http_request *req;
+    long status;
+    buf body;
+    ds_balance_req *next;
+};
 
 struct ds_stream {
     llm_stream base;
@@ -36,10 +48,12 @@ struct ds_client {
     loop *loop;
     http_client *http;
     char *url;
+    char *balance_url;
     char *auth;
     int max_attempts;
     uint64_t backoff_ms;
     ds_stream *streams;
+    ds_balance_req *balances;
     uint32_t rng;
 };
 
@@ -191,12 +205,81 @@ static llm_client *ds_open(loop *l, const llm_config *cfg) {
     buf_printf(&b, "%.*s/chat/completions", (int)blen, base);
     c->url = b.data;
     b = (buf){0};
+    buf_printf(&b, "%.*s/user/balance", (int)blen, base);
+    c->balance_url = b.data;
+    b = (buf){0};
     buf_printf(&b, "Authorization: Bearer %s", cfg->api_key ? cfg->api_key : "");
     c->auth = b.data;
     c->max_attempts = cfg->max_attempts > 0 ? cfg->max_attempts : 4;
     c->backoff_ms = cfg->backoff_ms ? cfg->backoff_ms : 1000;
     c->rng = (uint32_t)loop_now() | 1u;
     return &c->base;
+}
+
+/* ---- balance ------------------------------------------------------------------ */
+
+static void balance_unlink(ds_client *c, ds_balance_req *b) {
+    for (ds_balance_req **pp = &c->balances; *pp; pp = &(*pp)->next) {
+        if (*pp == b) {
+            *pp = b->next;
+            return;
+        }
+    }
+}
+
+static void balance_destroy(ds_balance_req *b) {
+    buf_free(&b->body);
+    free(b);
+}
+
+static void on_balance_status(http_request *r, long status, void *ud) {
+    UNUSED(r);
+    ds_balance_req *b = ud;
+    b->status = status;
+}
+
+static void on_balance_data(http_request *r, const char *bytes, size_t n, void *ud) {
+    UNUSED(r);
+    ds_balance_req *b = ud;
+    if (b->body.len < MAX_BALANCE_BODY)
+        buf_append(&b->body, bytes, MIN(n, MAX_BALANCE_BODY - b->body.len));
+}
+
+static void on_balance_done(http_request *r, const http_result *res, void *ud) {
+    UNUSED(r);
+    ds_balance_req *b = ud;
+    ds_client *c = b->client;
+    llm_balance_fn fn = b->fn;
+    void *fn_ud = b->ud;
+    llm_balance balance = {0};
+    buf err = {0};
+    if (res->curl_code != CURLE_OK) {
+        buf_printf(&err, "couldn't connect: %s", res->error);
+    } else if (b->status != 200) {
+        llm_error kind = ds_error_message(b->status, buf_str(&b->body), &err);
+        UNUSED(kind);
+    } else if (!ds_parse_balance(buf_str(&b->body), &balance, &err)) {
+        /* err was filled in by the parser */
+    }
+    balance_unlink(c, b);
+    balance_destroy(b);
+    if (fn) fn(err.len ? NULL : &balance, buf_str(&err), fn_ud);
+    llm_balance_free(&balance);
+    buf_free(&err);
+}
+
+static bool ds_fetch_balance(llm_client *base, llm_balance_fn fn, void *ud) {
+    ds_client *c = (ds_client *)base;
+    ds_balance_req *b = xcalloc(1, sizeof(*b));
+    b->client = c;
+    b->fn = fn;
+    b->ud = ud;
+    const char *headers[] = {c->auth, "Accept: application/json", NULL};
+    http_callbacks cb = {on_balance_status, on_balance_data, on_balance_done};
+    b->req = http_get(c->http, c->balance_url, headers, &cb, b);
+    b->next = c->balances;
+    c->balances = b;
+    return true;
 }
 
 static void ds_close(llm_client *base) {
@@ -208,9 +291,15 @@ static void ds_close(llm_client *base) {
         destroy_stream(s); /* its request dies with the http client below */
     }
     http_client_free(c->http);
+    while (c->balances) {
+        ds_balance_req *b = c->balances;
+        c->balances = b->next;
+        balance_destroy(b);
+    }
     if (c->auth) memset(c->auth, 0, strlen(c->auth));
     free(c->auth);
     free(c->url);
+    free(c->balance_url);
     free(c);
 }
 
@@ -271,4 +360,5 @@ const llm_provider LLM_DEEPSEEK = {
     .chat = ds_chat,
     .cancel = ds_cancel,
     .cost = ds_cost,
+    .balance = ds_fetch_balance,
 };

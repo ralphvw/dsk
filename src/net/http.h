@@ -34,6 +34,9 @@ void http_client_free(http_client *c);
 /* `headers` is a NULL-terminated list of "Name: value" lines. The body is copied. */
 http_request *http_post(http_client *c, const char *url, const char *const *headers, str body,
                         const http_callbacks *cb, void *ud);
+/* A GET request with a short deadline; for small account/data endpoints. */
+http_request *http_get(http_client *c, const char *url, const char *const *headers,
+                       const http_callbacks *cb, void *ud);
 
 /*
  * Stop a request. No callbacks fire after this, even from inside one of its

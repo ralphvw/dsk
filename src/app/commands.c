@@ -11,6 +11,7 @@ static const command COMMANDS[] = {
     {CMD_MODEL, "model", NULL, "[name]", "switch models"},
     {CMD_AUTO, "auto", NULL, NULL, "edit and run commands without asking, or ask again"},
     {CMD_COPY, "copy", NULL, "[code]", "copy the last reply, or its last code block"},
+    {CMD_USAGE, "usage", NULL, NULL, "show token usage and cost"},
     {CMD_QUIT, "quit", "exit", NULL, "leave dsk"},
 };
 
