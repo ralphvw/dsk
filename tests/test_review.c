@@ -313,6 +313,27 @@ static void cancel_task(void) {
     release_fake(&ctx);
 }
 
+static void on_unused_event(const ag_event *ev, void *ud) {
+    UNUSED(ev);
+    UNUSED(ud);
+}
+
+static void injects_message(void) {
+    loop *l = loop_new();
+    agent_config ac = {.loop = l, .params = {.model = "fake-model"}, .cwd = "."};
+    agent *a = agent_new(&ac, on_unused_event, NULL);
+    size_t n;
+    const llm_message *h = agent_history(a, &n);
+    CHECK_EQ(n, 1); /* system prompt */
+    CHECK(agent_add_message(a, LLM_ASSISTANT, S("Review · main...HEAD")));
+    h = agent_history(a, &n);
+    CHECK_EQ(n, 2);
+    CHECK_EQ(h[1].role, LLM_ASSISTANT);
+    CHECK_STR(str_from(h[1].content), "Review · main...HEAD");
+    agent_free(a);
+    loop_free(l);
+}
+
 static void review_prompt(void) {
     buf out = {0};
     review_build_prompt("main", S("@@ -1 +1 @@\n-old\n+new\n"), &out);
@@ -359,6 +380,7 @@ static void collects_git_diff(void) {
 int main(void) {
     RUN(read_only_task);
     RUN(cancel_task);
+    RUN(injects_message);
     RUN(review_prompt);
     RUN(collects_git_diff);
     buf_free(&g_output);

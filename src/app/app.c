@@ -54,6 +54,7 @@ typedef struct {
     editor ed;
     suggester suggest;
     task_manager *tasks;
+    buf pending_reviews; /* finished reviews waiting for an idle main agent */
     buf out;
     app_options opts;
     const dsk_config *cfg;
@@ -379,6 +380,23 @@ static void on_suggest(void *ud, const llm_usage *usage) {
     request_frame(a, true);
 }
 
+static void queue_for_history(app *a, str text) {
+    if (!a->agent) return;
+    if (a->pending_reviews.len) buf_puts(&a->pending_reviews, "\n\n");
+    buf_append_str(&a->pending_reviews, text);
+    if (!agent_busy(a->agent) &&
+        agent_add_message(a->agent, LLM_ASSISTANT, buf_str(&a->pending_reviews))) {
+        buf_clear(&a->pending_reviews);
+        save(a);
+    }
+}
+
+static void flush_pending_reviews(app *a) {
+    if (!a->pending_reviews.len || !a->agent || agent_busy(a->agent)) return;
+    if (agent_add_message(a->agent, LLM_ASSISTANT, buf_str(&a->pending_reviews)))
+        buf_clear(&a->pending_reviews);
+}
+
 static void on_task(void *ud, const task *t, const llm_usage *usage, bool finished) {
     app *a = ud;
     if (usage) add_cost_for(a, t->model, usage);
@@ -386,11 +404,15 @@ static void on_task(void *ud, const task *t, const llm_usage *usage, bool finish
         uint64_t now = loop_now();
         str title = t->title.len ? buf_str(&t->title) : str_from(t->name);
         if (t->state == TASK_DONE) {
-            note(a, ENTRY_NOTE, title);
+            buf shown = {0};
+            buf_printf(&shown, "**%.*s**\n\n", (int)title.n, title.p);
             if (t->output.len)
-                transcript_add(&a->tr, ENTRY_INFO, buf_str(&t->output), now);
+                buf_append_str(&shown, buf_str(&t->output));
             else
-                note(a, ENTRY_NOTE, S("The review came back empty."));
+                buf_puts(&shown, "The review came back empty.");
+            transcript_add(&a->tr, ENTRY_ASSISTANT, buf_str(&shown), now);
+            queue_for_history(a, buf_str(&shown));
+            buf_free(&shown);
         } else if (t->state == TASK_FAILED) {
             buf msg = {0};
             buf_printf(&msg, "%.*s failed: %.*s", (int)title.n, title.p,
@@ -550,6 +572,7 @@ static void on_agent(const ag_event *ev, void *ud) {
         if (ev->reason == AG_END_LIMIT)
             note(a, ENTRY_NOTE,
                  S("Stopped after a long run of tool calls. Say \"go on\" to continue."));
+        flush_pending_reviews(a);
         save(a);
         if (ev->reason == AG_END_ANSWERED || ev->reason == AG_END_LIMIT ||
             ev->reason == AG_END_COMPACTED)
@@ -1552,5 +1575,6 @@ int app_run(const app_options *opts) {
     editor_free(&a.ed);
     input_free(&a.in);
     buf_free(&a.out);
+    buf_free(&a.pending_reviews);
     return 0;
 }

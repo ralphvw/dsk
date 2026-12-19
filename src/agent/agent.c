@@ -607,6 +607,13 @@ void agent_reset(agent *a) {
     a->context = 0;
 }
 
+bool agent_add_message(agent *a, llm_role role, str text) {
+    if (!a || a->st != ST_IDLE) return false;
+    push(a, llm_text(role, text));
+    a->context = 0;
+    return true;
+}
+
 void agent_use(agent *a, llm_client *client, const char *model, long context_window) {
     if (a->st != ST_IDLE) return;
     if (client) a->cfg.client = client;

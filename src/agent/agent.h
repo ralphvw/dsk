@@ -110,6 +110,10 @@ void agent_reset(agent *a);
 /* While idle: talk to another model from now on. */
 void agent_use(agent *a, llm_client *client, const char *model, long context_window);
 
+/* While idle: add a message to the history without starting a turn (for out-of-band
+   results such as a background review). Returns false if the agent is busy. */
+bool agent_add_message(agent *a, llm_role role, str text);
+
 /* A message the agent wrote itself (a nudge to carry on after compacting), not the user. */
 bool agent_internal_message(const llm_message *m);
 
