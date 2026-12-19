@@ -90,8 +90,10 @@ bool review_collect_diff(const char *cwd, const char *base, size_t max_bytes, bu
         return false;
     }
     size_t cap = max_bytes ? MIN(max_bytes, (size_t)REVIEW_DIFF_MAX) : (size_t)REVIEW_DIFF_MAX;
-    char spec[260];
-    snprintf(spec, sizeof(spec), "%s...HEAD", base);
+    size_t base_len = strlen(base); /* valid_ref caps this at 255 */
+    char spec[264];
+    memcpy(spec, base, base_len);
+    memcpy(spec + base_len, "...HEAD", 8); /* includes the NUL */
     int out[2] = {-1, -1}, errp[2] = {-1, -1};
     if (pipe(out) < 0 || pipe(errp) < 0) {
         for (int i = 0; i < 2; i++) {
