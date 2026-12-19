@@ -640,7 +640,7 @@ static bool in_git_repo(const char *cwd) {
 
 void agent_default_prompt(const char *cwd, buf *out) {
     struct utsname u;
-    char os[200] = "unknown";
+    char os[800] = "unknown";
     if (uname(&u) == 0) snprintf(os, sizeof(os), "%s %s (%s)", u.sysname, u.release, u.machine);
     char date[32];
     time_t now = time(NULL);

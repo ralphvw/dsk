@@ -435,7 +435,7 @@ static void on_agent(const ag_event *ev, void *ud) {
         if (ev->usage) add_cost(a, ev->usage);
         if (a->session) session_compacted(a->session, agent_summary(a->agent), history_len(a));
         if (!e) break;
-        char before[16], after[16];
+        char before[32], after[32];
         fmt_tokens(ev->tokens_before, before, sizeof(before));
         fmt_tokens(agent_context(a->agent), after, sizeof(after));
         buf_clear(&e->text);
@@ -930,7 +930,7 @@ static void draw_status(app *a, int y) {
     } else if (busy(a)) {
         snprintf(right, sizeof(right), "esc to stop");
     } else if (a->have_usage && history_len(a) > 1) {
-        char tok[16];
+        char tok[32];
         fmt_tokens(agent_context(a->agent), tok, sizeof(tok));
         snprintf(right, sizeof(right), "%s tokens · $%.*f", tok, a->spent < 0.01 ? 4 : 2, a->spent);
     } else {

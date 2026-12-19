@@ -8,7 +8,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static char home[256], project[256];
+static char home[1024], project[1024];
 
 static size_t files_in(const char *dir) {
     DIR *d = opendir(dir);
@@ -145,7 +145,7 @@ static void lists_and_finds(void) {
     UNUSED(first);
 
     /* another folder has its own */
-    char other[300];
+    char other[1100];
     snprintf(other, sizeof(other), "%s/elsewhere", home);
     mkdir(other, 0700);
     CHECK_EQ(session_list(other, &list), 0);
