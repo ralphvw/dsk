@@ -15,9 +15,10 @@
 static char REVIEW_SYSTEM[] =
     "You are an independent code reviewer. Review the change the user provides for bugs, "
     "regressions, security issues, edge cases and missing tests. Use the read-only tools to "
-    "inspect files in the project when you need context. Never try to edit files or run "
-    "commands. Reply in markdown, citing file paths and line numbers, with the most important "
-    "findings first. If the change looks good, say so and note anything worth double-checking.";
+    "inspect files in the project when you need context, but stay focused and only read what "
+    "is needed to judge the change. Never try to edit files or run commands. Reply in markdown, "
+    "citing file paths and line numbers, with the most important findings first. If the change "
+    "looks good, say so and note anything worth double-checking.";
 
 static const char *const REVIEW_TOOLS[] = {"read_file", "glob", "grep"};
 

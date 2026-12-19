@@ -43,6 +43,7 @@
 #define MARGIN           UI_MARGIN
 #define LIST_ROWS        8   /* the most a list above the input shows at once */
 #define SHOW_MAX         400 /* messages of a resumed conversation put back on screen */
+#define REVIEW_MAX_STEPS 40  /* read-only review may inspect several files */
 
 typedef enum { MENU_NONE, MENU_RESUME, MENU_MODEL } menu_kind;
 
@@ -858,7 +859,7 @@ static void start_review(app *a, str arg) {
         .context_window = info ? info->context : 0,
         .allowed_tools = tools,
         .nallowed_tools = ntools,
-        .max_steps = 16,
+        .max_steps = REVIEW_MAX_STEPS,
     };
     if (!task_start(a->tasks, &spec))
         note(a, ENTRY_ERROR, S("Couldn't start the review task."));
