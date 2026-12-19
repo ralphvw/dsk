@@ -40,6 +40,7 @@ Type `/` in dsk for a list; `⇥` completes, `⏎` runs.
 | Key | |
 |---|---|
 | `⏎` | Send. |
+| `⇥` | When the input is empty, accept the suggested prompt; while typing `/`, complete the command. |
 | `⌥⏎`, `⇧⏎`, `⌃J` | New line. |
 | `esc` | Stop dsk while it works; clear a selection; close a list. |
 | `⌃C` | Clear the input, stop dsk, or quit when there's nothing to stop. |
