@@ -40,7 +40,7 @@ Type `/` in dsk for a list; `⇥` completes, `⏎` runs.
 
 | Key | |
 |---|---|
-| `⏎` | Send. |
+| `⏎` | Send. While dsk is working, queues the message to be added at the next model step. |
 | `⇥` | When the input is empty, accept the suggested prompt; while typing `/`, complete the command. |
 | `⌥⏎`, `⇧⏎`, `⌃J` | New line. |
 | `esc` | Stop dsk while it works; clear a selection; close a list. |

@@ -25,6 +25,7 @@ typedef enum {
     AG_TOOL_DONE, /* job: finished; its result is ready */
     AG_COMPACT,   /* automatic: summarizing the conversation to make room has begun */
     AG_COMPACTED, /* text: the summary, usage: what it cost; the history is now just that */
+    AG_QUEUED,    /* text: a queued user message has been added to the history */
     AG_ERROR,     /* text, status, error: the request failed */
     AG_DONE,      /* reason: the turn is over */
 } ag_event_kind;
@@ -86,6 +87,10 @@ void agent_free(agent *a);
 
 /* Start a turn. Ignored while one is running. Compacts first if the context is nearly full. */
 void agent_send(agent *a, str text);
+/* Queue a user message to be added at the next model step (between tools, or as
+   the next turn after the current answer). Useful for steering while busy. */
+bool agent_queue(agent *a, str text);
+size_t agent_queued(const agent *a);
 /* Summarize the conversation and carry on from the summary alone, to free up context.
    `focus` (may be empty) says what the summary should keep. Ends with AG_END_COMPACTED. */
 void agent_compact(agent *a, str focus);

@@ -315,9 +315,71 @@ static void cancel_task(void) {
     release_fake(&ctx);
 }
 
+static int g_queued_events, g_done_events;
+static buf g_queued_text;
+
+static void on_queue_event(const ag_event *ev, void *ud) {
+    UNUSED(ud);
+    switch (ev->kind) {
+    case AG_QUEUED:
+        g_queued_events++;
+        buf_append_str(&g_queued_text, ev->text);
+        break;
+    case AG_DONE:
+        g_done_events++;
+        if (g_loop) loop_stop(g_loop);
+        break;
+    case AG_ERROR: CHECK(0); break;
+    default: break;
+    }
+}
+
 static void on_unused_event(const ag_event *ev, void *ud) {
     UNUSED(ev);
     UNUSED(ud);
+}
+
+static void queues_messages(void) {
+    fake_reply replies[] = {
+        {.content = "first answer", .delay_ms = 10},
+        {.content = "second answer"},
+    };
+    loop *l = loop_new();
+    fake_ctx ctx;
+    reset_fake(&ctx, l, replies, ARRAY_LEN(replies));
+    g_queued_events = g_done_events = 0;
+    buf_clear(&g_queued_text);
+
+    agent_config ac = {
+        .loop = l,
+        .client = &ctx.client.base,
+        .params = {.model = "fake-model"},
+        .cwd = ".",
+        .max_steps = 4,
+    };
+    agent *a = agent_new(&ac, on_queue_event, NULL);
+    agent_send(a, S("first"));
+    CHECK(agent_busy(a));
+    CHECK(agent_queue(a, S("extra context")));
+    CHECK_EQ(agent_queued(a), 1);
+    loop_run(l);
+
+    CHECK_EQ(g_queued_events, 1);
+    CHECK_STR(buf_str(&g_queued_text), "extra context");
+    CHECK_EQ(g_done_events, 1);
+    CHECK_EQ(agent_queued(a), 0);
+    size_t n;
+    const llm_message *h = agent_history(a, &n);
+    CHECK_EQ(n, 5);
+    CHECK_STR(str_from(h[1].content), "first");
+    CHECK_STR(str_from(h[3].content), "extra context");
+    CHECK_STR(str_from(h[4].content), "second answer");
+    CHECK_EQ(ctx.nreq, 2);
+    CHECK(str_find(buf_str(&ctx.req[1].content), S("extra context")) != NULL);
+
+    agent_free(a);
+    loop_free(l);
+    release_fake(&ctx);
 }
 
 static void injects_message(void) {
@@ -392,10 +454,12 @@ static void collects_git_diff(void) {
 int main(void) {
     RUN(read_only_task);
     RUN(cancel_task);
+    RUN(queues_messages);
     RUN(injects_message);
     RUN(review_prompt);
     RUN(collects_git_diff);
     buf_free(&g_output);
     buf_free(&g_error);
+    buf_free(&g_queued_text);
     return TEST_EXIT();
 }

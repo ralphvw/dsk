@@ -567,6 +567,13 @@ static void on_agent(const ag_event *ev, void *ud) {
         a->live = SIZE_MAX;
         break;
     }
+    case AG_QUEUED:
+        a->declined = false;
+        leave_splash(a);
+        a->tr.scroll = 0;
+        transcript_add(&a->tr, ENTRY_USER, ev->text, now);
+        save(a);
+        break;
     case AG_ERROR:
         if (e && e->live && !e->text.len && !e->reasoning.len) {
             e->kind = ENTRY_ERROR; /* the reply never came: say why in its place */
@@ -620,7 +627,7 @@ static void show_help(app *a) {
         buf_putc(&md, '\n');
     }
     buf_puts(&md, "\n**Keys**\n\n"
-                  "- `⏎` send, `⌥⏎` new line\n"
+                  "- `⏎` send, `⌥⏎` new line; while working, ⏎ queues the message\n"
                   "- `⇥` accept the suggested prompt when the input is empty\n"
                   "- `⇧⇥` auto mode: edits and commands run without asking\n"
                   "- `esc` stop dsk, `⌃C` clear the input or quit\n"
@@ -1114,9 +1121,15 @@ static void draw_status(app *a, int y) {
             snprintf(label, sizeof(label), " · reviewing");
         else
             snprintf(label, sizeof(label), " · %zu reviews", bg);
-        screen_text(s, x, y, str_from(label), dim, s->cols);
+        x = screen_text(s, x, y, str_from(label), dim, s->cols);
     } else if (a->pending_reviews.len) {
-        screen_text(s, x, y, S(" · review ready"), dim, s->cols);
+        x = screen_text(s, x, y, S(" · review ready"), dim, s->cols);
+    }
+    size_t queued = a->agent ? agent_queued(a->agent) : 0;
+    if (queued) {
+        char label[32];
+        snprintf(label, sizeof(label), " · %zu queued", queued);
+        screen_text(s, x, y, str_from(label), dim, s->cols);
     }
 
     char right[96];
@@ -1311,7 +1324,13 @@ static void submit(app *a) {
         buf_free(&line);
         return;
     }
-    if (busy(a)) return;
+    if (busy(a)) {
+        if (agent_queue(a->agent, text)) {
+            clear_input(a);
+            toast(a, "Queued");
+        }
+        return;
+    }
     leave_splash(a);
     suggester_clear(&a->suggest);
     uint64_t now = loop_now();
