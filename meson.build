@@ -60,6 +60,7 @@ core_src = files(
 lib_src = core_src + files(
   'src/agent/agent.c',
   'src/app/commands.c',
+  'src/app/suggest.c',
   'src/llm/deepseek/client.c',
   'src/llm/deepseek/decode.c',
   'src/llm/deepseek/pricing.c',
@@ -119,7 +120,7 @@ executable('md-preview', 'tools/md_preview.c',
   c_args: warnings,
 )
 
-foreach t : ['core', 'input', 'editor', 'text', 'loop', 'screen', 'sse', 'llm', 'markdown', 'tools', 'session']
+foreach t : ['core', 'input', 'editor', 'text', 'loop', 'screen', 'sse', 'llm', 'markdown', 'tools', 'session', 'suggest']
   test(t, executable('test_' + t, 'tests/test_' + t + '.c',
     dependencies: dsk_dep,
     c_args: warnings,

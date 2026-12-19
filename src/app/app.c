@@ -4,6 +4,7 @@
 #include "app/commands.h"
 #include "app/picker.h"
 #include "app/pulse.h"
+#include "app/suggest.h"
 #include "app/transcript.h"
 #include "core/utf8.h"
 #include "loop/loop.h"
@@ -48,6 +49,7 @@ typedef struct {
     screen scr;
     input_decoder in;
     editor ed;
+    suggester suggest;
     buf out;
     app_options opts;
     const dsk_config *cfg;
@@ -97,6 +99,7 @@ typedef struct {
 } app;
 
 static void request_frame(app *a, bool fast);
+static void request_suggestion(app *a);
 static void on_esc_timeout(loop *l, void *ud);
 static void on_agent(const ag_event *ev, void *ud);
 
@@ -117,6 +120,20 @@ static entry *tool_entry(app *a) {
 static bool waiting_for_words(app *a) {
     entry *e = live_entry(a);
     return e && e->live && !e->text.len;
+}
+
+typedef struct {
+    str text;
+    bool accept; /* Tab inserts it into the empty editor */
+} input_hint;
+
+static input_hint input_hint_for(const app *a) {
+    if (a->tr.ask.active || a->menu_kind != MENU_NONE)
+        return (input_hint){S("Choose above"), false};
+    if (a->declined) return (input_hint){S("Tell dsk what to do instead"), false};
+    str suggestion = suggester_text(&a->suggest);
+    if (suggestion.n) return (input_hint){suggestion, true};
+    return (input_hint){S("Ask anything"), false};
 }
 
 static double splash_alpha(const app *a, uint64_t now) {
@@ -245,6 +262,7 @@ static void show_session(app *a, const session_data *d) {
 
 /* Make `s` the conversation in use, its messages (if any) the agent's history. */
 static void adopt_session(app *a, session *s, const session_data *d) {
+    suggester_clear(&a->suggest);
     session_close(a->session);
     a->session = s;
     a->save_warned = false;
@@ -257,6 +275,7 @@ static void adopt_session(app *a, session *s, const session_data *d) {
     agent_restore(a->agent, d->messages + d->context_from, d->n - d->context_from, d->summary);
     session_mark_saved(a->session, history_len(a));
     a->have_usage = true; /* show how big it is */
+    request_suggestion(a);
 }
 
 /* ---- models ------------------------------------------------------------------ */
@@ -290,12 +309,14 @@ static bool use_model(app *a, const char *model, buf *why) {
             };
             a->agent = agent_new(&ac, on_agent, a);
         }
+        suggester_clear(&a->suggest); /* its stream belongs to the old client */
         llm_close(a->client);
         a->client = client;
         a->provider = p;
     }
     snprintf(a->model, sizeof(a->model), "%s", model);
     if (a->session) session_model(a->session, model);
+    request_suggestion(a);
     return true;
 }
 
@@ -333,6 +354,21 @@ static void fmt_tokens(long n, char *out, size_t size) {
         snprintf(out, size, "%.1fk", (double)n / 1000.0);
     else
         snprintf(out, size, "%ldk", n / 1000);
+}
+
+static void request_suggestion(app *a) {
+    if (!a->agent || !a->client) return;
+    size_t n;
+    const llm_message *history = agent_history(a->agent, &n);
+    llm_params params = {.model = a->model, .thinking = LLM_THINK_OFF, .max_tokens = 96};
+    suggester_request(&a->suggest, a->client, &params, history, n,
+                      str_from(agent_summary(a->agent)));
+}
+
+static void on_suggest(void *ud, const llm_usage *usage) {
+    app *a = ud;
+    if (usage) add_cost(a, usage);
+    request_frame(a, true);
 }
 
 static void on_agent(const ag_event *ev, void *ud) {
@@ -478,6 +514,9 @@ static void on_agent(const ag_event *ev, void *ud) {
             note(a, ENTRY_NOTE,
                  S("Stopped after a long run of tool calls. Say \"go on\" to continue."));
         save(a);
+        if (ev->reason == AG_END_ANSWERED || ev->reason == AG_END_LIMIT ||
+            ev->reason == AG_END_COMPACTED)
+            request_suggestion(a);
         break;
     }
     request_frame(a, true);
@@ -498,6 +537,7 @@ static void show_help(app *a) {
     }
     buf_puts(&md, "\n**Keys**\n\n"
                   "- `⏎` send, `⌥⏎` new line\n"
+                  "- `⇥` accept the suggested prompt when the input is empty\n"
                   "- `⇧⇥` auto mode: edits and commands run without asking\n"
                   "- `esc` stop dsk, `⌃C` clear the input or quit\n"
                   "- `PgUp` `PgDn` or the wheel scroll\n"
@@ -756,6 +796,7 @@ static void run_command(app *a, const command *cmd, str name, str args) {
         } else if (history_len(a) <= 1) {
             note(a, ENTRY_NOTE, S("There's nothing to compact yet."));
         } else {
+            suggester_clear(&a->suggest);
             agent_compact(a->agent, args);
         }
         break;
@@ -857,10 +898,13 @@ static void draw_input(app *a, int y) {
     if (field < 4) return;
     str text = editor_text(&a->ed);
     if (!text.n) {
-        str hint = asking        ? S("Choose above")
-                   : a->declined ? S("Tell dsk what to do instead")
-                                 : S("Ask anything");
-        screen_text(s, x0, y, hint, STYLE_FG(THEME_TERTIARY), x0 + field);
+        input_hint hint = input_hint_for(a);
+        int end = x0 + field;
+        if (hint.accept && field > 6) {
+            end -= 2;
+            screen_put(s, x0 + field - 1, y, S("⇥"), 1, STYLE_FG(THEME_FAINT));
+        }
+        screen_text(s, x0, y, hint.text, STYLE_FG(THEME_TERTIARY), end);
         screen_set_cursor(s, x0, y, !asking);
         return;
     }
@@ -1104,6 +1148,7 @@ static void submit(app *a) {
     }
     if (busy(a)) return;
     leave_splash(a);
+    suggester_clear(&a->suggest);
     uint64_t now = loop_now();
     transcript_add(&a->tr, ENTRY_USER, text, now);
     a->declined = false;
@@ -1177,6 +1222,16 @@ static bool handle_menu_key(app *a, const input_event *ev) {
     return true;
 }
 
+static bool handle_suggestion_key(app *a, const input_event *ev) {
+    if (ev->kind != INPUT_KEY || ev->key != KEY_TAB || ev->mods != 0) return false;
+    if (!editor_empty(&a->ed)) return false;
+    input_hint hint = input_hint_for(a);
+    if (!hint.accept || !hint.text.n) return false;
+    editor_insert(&a->ed, hint.text);
+    request_frame(a, true);
+    return true;
+}
+
 static void handle_event(app *a, const input_event *ev) {
     if (ev->kind == INPUT_FOCUS_IN || ev->kind == INPUT_FOCUS_OUT) {
         a->focused = ev->kind == INPUT_FOCUS_IN; /* in the background, the pulse rests */
@@ -1237,6 +1292,7 @@ static void handle_event(app *a, const input_event *ev) {
         }
     }
     if (handle_slash_key(a, ev)) return;
+    if (handle_suggestion_key(a, ev)) return;
     if (ev->kind == INPUT_KEY) {
         switch (ev->key) {
         case KEY_ESCAPE:
@@ -1346,6 +1402,7 @@ int app_run(const app_options *opts) {
     picker_init(&a.menu, LIST_ROWS);
     input_init(&a.in);
     editor_init(&a.ed);
+    suggester_init(&a.suggest, on_suggest, &a);
     term_size sz = term_get_size();
     screen_init(&a.scr, sz.cols, sz.rows, term_get_caps()->truecolor);
     a.scr.cursor_drawn = term_get_caps()->multiplexed;
@@ -1368,6 +1425,7 @@ int app_run(const app_options *opts) {
     term_close();
     if (a.agent && agent_busy(a.agent)) agent_cancel(a.agent); /* keep what was said */
     save(&a);
+    suggester_free(&a.suggest);
     agent_free(a.agent); /* stops a running command before anything else goes */
     session_close(a.session);
     llm_close(a.client);
