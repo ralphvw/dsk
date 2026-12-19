@@ -64,6 +64,7 @@ lib_src = core_src + files(
   'src/app/suggest.c',
   'src/app/tasks.c',
   'src/app/usage.c',
+  'src/llm/deepseek/balance.c',
   'src/llm/deepseek/client.c',
   'src/llm/deepseek/decode.c',
   'src/llm/deepseek/pricing.c',

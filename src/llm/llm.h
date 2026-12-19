@@ -48,6 +48,22 @@ typedef struct {
     long reasoning; /* of those, thinking */
 } llm_usage;
 
+typedef struct {
+    char currency[16];
+    double total, granted, topped_up;
+} llm_balance_info;
+
+typedef struct {
+    bool available;
+    llm_balance_info *infos;
+    size_t ninfos;
+} llm_balance;
+
+void llm_balance_free(llm_balance *b);
+
+/* One callback with the account balance, or an error. Never called before the fetch returns. */
+typedef void (*llm_balance_fn)(const llm_balance *balance, str error, void *ud);
+
 typedef enum { LLM_THINK_DEFAULT, LLM_THINK_ON, LLM_THINK_OFF } llm_thinking;
 
 /* A tool the model may call. */
@@ -134,6 +150,8 @@ struct llm_provider {
     void (*cancel)(llm_stream *s);
     /* USD, or negative when the price isn't known. */
     double (*cost)(const char *model, const llm_usage *u, time_t when);
+    /* Fetch the account balance; NULL when the provider doesn't expose one. */
+    bool (*balance)(llm_client *c, llm_balance_fn fn, void *ud);
 };
 
 /* A model dsk knows about. Other names still work; they just go to the default provider. */

@@ -280,6 +280,37 @@ static void prices(void) {
     CHECK(llm_cost("deepseek-flash", &million_miss, wed_peak) == peak);
 }
 
+static void parses_balance(void) {
+    llm_balance b;
+    buf err = {0};
+    CHECK(ds_parse_balance(S("{\"is_available\":true,\"balance_infos\":[{\"currency\":\"CNY\","
+                             "\"total_balance\":\"110.00\",\"granted_balance\":\"10.00\","
+                             "\"topped_up_balance\":\"100.00\"}]}"),
+                           &b, &err));
+    CHECK(b.available);
+    CHECK_EQ(b.ninfos, 1);
+    if (b.ninfos == 1) {
+        CHECK_STR(str_from(b.infos[0].currency), "CNY");
+        CHECK(b.infos[0].total > 109.99 && b.infos[0].total < 110.01);
+        CHECK(b.infos[0].granted > 9.99 && b.infos[0].granted < 10.01);
+        CHECK(b.infos[0].topped_up > 99.99 && b.infos[0].topped_up < 100.01);
+    }
+    llm_balance_free(&b);
+
+    CHECK(ds_parse_balance(
+        S("{\"is_available\":false,\"balance_infos\":[{\"currency\":\"USD\","
+          "\"total_balance\":5.5,\"granted_balance\":0,\"topped_up_balance\":5.5}]}"),
+        &b, &err));
+    CHECK(!b.available);
+    CHECK_EQ(b.ninfos, 1);
+    if (b.ninfos == 1) CHECK_STR(str_from(b.infos[0].currency), "USD");
+    llm_balance_free(&b);
+
+    CHECK(!ds_parse_balance(S("not json"), &b, &err));
+    CHECK(err.len > 0);
+    buf_free(&err);
+}
+
 /* ---- the model layer ------------------------------------------------------ */
 
 static void registry(void) {
@@ -316,6 +347,7 @@ int main(void) {
     RUN(error_messages);
     RUN(builds_requests);
     RUN(prices);
+    RUN(parses_balance);
     RUN(registry);
     return TEST_EXIT();
 }

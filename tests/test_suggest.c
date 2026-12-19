@@ -137,6 +137,7 @@ static const llm_provider FAKE_PROVIDER = {
     .chat = fake_chat,
     .cancel = fake_cancel,
     .cost = fake_cost,
+    .balance = NULL,
 };
 
 static int ready_count;

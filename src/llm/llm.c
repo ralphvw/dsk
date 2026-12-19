@@ -2,6 +2,7 @@
 
 #include "llm/deepseek/deepseek.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 /* Providers, the default first. */
@@ -37,4 +38,9 @@ const llm_provider *llm_provider_for(const char *model) {
 
 double llm_cost(const char *model, const llm_usage *u, time_t when) {
     return llm_provider_for(model)->cost(model, u, when);
+}
+
+void llm_balance_free(llm_balance *b) {
+    free(b->infos);
+    *b = (llm_balance){0};
 }

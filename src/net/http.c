@@ -151,8 +151,8 @@ void http_client_free(http_client *c) {
     free(c);
 }
 
-http_request *http_post(http_client *c, const char *url, const char *const *headers, str body,
-                        const http_callbacks *cb, void *ud) {
+static http_request *http_start(http_client *c, const char *url, const char *const *headers,
+                                const http_callbacks *cb, void *ud, bool get, str body) {
     http_request *r = xcalloc(1, sizeof(*r));
     r->client = c;
     r->cb = *cb;
@@ -167,8 +167,13 @@ http_request *http_post(http_client *c, const char *url, const char *const *head
     CURL *e = r->easy;
     curl_easy_setopt(e, CURLOPT_URL, url);
     curl_easy_setopt(e, CURLOPT_HTTPHEADER, r->headers);
-    curl_easy_setopt(e, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body.n);
-    curl_easy_setopt(e, CURLOPT_COPYPOSTFIELDS, body.p);
+    if (get) {
+        curl_easy_setopt(e, CURLOPT_HTTPGET, 1L);
+        curl_easy_setopt(e, CURLOPT_TIMEOUT_MS, 15000L);
+    } else {
+        curl_easy_setopt(e, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body.n);
+        curl_easy_setopt(e, CURLOPT_COPYPOSTFIELDS, body.p);
+    }
     curl_easy_setopt(e, CURLOPT_WRITEFUNCTION, on_write);
     curl_easy_setopt(e, CURLOPT_WRITEDATA, r);
     curl_easy_setopt(e, CURLOPT_PRIVATE, r);
@@ -184,6 +189,16 @@ http_request *http_post(http_client *c, const char *url, const char *const *head
     c->requests = r;
     if (curl_multi_add_handle(c->multi, e) != CURLM_OK) die("curl: add handle failed");
     return r;
+}
+
+http_request *http_post(http_client *c, const char *url, const char *const *headers, str body,
+                        const http_callbacks *cb, void *ud) {
+    return http_start(c, url, headers, cb, ud, false, body);
+}
+
+http_request *http_get(http_client *c, const char *url, const char *const *headers,
+                       const http_callbacks *cb, void *ud) {
+    return http_start(c, url, headers, cb, ud, true, (str){0});
 }
 
 static void reap(loop *l, void *ud) {

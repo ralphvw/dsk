@@ -32,6 +32,25 @@ static void adds_and_totals(void) {
     CHECK_EQ(single.cost, 0.0);
 }
 
+static void formats_balance(void) {
+    llm_balance_info infos[] = {
+        {"CNY", 110.0, 10.0, 100.0},
+        {"USD", 5.5, 0.0, 5.5},
+    };
+    llm_balance bal = {.available = true, .infos = infos, .ninfos = ARRAY_LEN(infos)};
+    buf out = {0};
+    usage_balance_section(&bal, S(""), &out);
+    CHECK(str_find(buf_str(&out), S("**Account balance**")) != NULL);
+    CHECK(str_find(buf_str(&out), S("Available: yes")) != NULL);
+    CHECK(str_find(buf_str(&out), S("| CNY | 110.00 | 10.00 | 100.00 |")) != NULL);
+    CHECK(str_find(buf_str(&out), S("| USD | 5.50 | 0.00 | 5.50 |")) != NULL);
+
+    usage_balance_section(NULL, S("Set the API key to fetch the account balance."), &out);
+    CHECK_STR(buf_str(&out),
+              "**Account balance**\n\nSet the API key to fetch the account balance.\n");
+    buf_free(&out);
+}
+
 static void formats_report(void) {
     usage_totals t = {0};
     llm_usage chat = {.input = 100, .cached = 80, .output = 20, .reasoning = 5};
@@ -56,6 +75,7 @@ static void formats_report(void) {
 
 int main(void) {
     RUN(adds_and_totals);
+    RUN(formats_balance);
     RUN(formats_report);
     return TEST_EXIT();
 }

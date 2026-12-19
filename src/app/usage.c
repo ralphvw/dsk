@@ -47,6 +47,30 @@ static void format_cost(const usage_stats *s, char *out, size_t size) {
         snprintf(out, size, "$%.4f", s->cost);
 }
 
+void usage_balance_section(const llm_balance *balance, str unavailable, buf *out) {
+    buf_clear(out);
+    buf_puts(out, "**Account balance**\n\n");
+    if (!balance) {
+        if (unavailable.n)
+            buf_append(out, unavailable.p, unavailable.n);
+        else
+            buf_puts(out, "Unavailable.");
+        buf_putc(out, '\n');
+        return;
+    }
+    buf_printf(out, "Available: %s\n\n", balance->available ? "yes" : "no");
+    if (!balance->ninfos) {
+        buf_puts(out, "No balance information returned.\n");
+        return;
+    }
+    buf_puts(out, "| Currency | Total | Granted | Topped up |\n|---|---:|---:|---:|\n");
+    for (size_t i = 0; i < balance->ninfos; i++) {
+        const llm_balance_info *bi = &balance->infos[i];
+        buf_printf(out, "| %s | %.2f | %.2f | %.2f |\n", bi->currency, bi->total, bi->granted,
+                   bi->topped_up);
+    }
+}
+
 void usage_report(const usage_totals *t, const char *model, long context_tokens,
                   long context_window, buf *out) {
     buf_clear(out);

@@ -34,7 +34,7 @@ Type `/` in dsk for a list; `⇥` completes, `⏎` runs.
 | `/model [name]` | Switch models: pick from a list, or name one. |
 | `/auto` | Turn auto mode on or off. |
 | `/copy [code]` | Copy the last reply as markdown, or with `code`, its last code block. |
-| `/usage` | Show token usage and cost since dsk started (chat, background reviews, and suggestions). |
+| `/usage` | Fetch the live account balance and show token usage and cost since dsk started (chat, background reviews, and suggestions). |
 | `/quit` (or `/exit`) | Leave dsk. |
 
 ## Keys

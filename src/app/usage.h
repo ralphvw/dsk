@@ -26,6 +26,9 @@ void usage_stats_add(usage_stats *s, const llm_usage *u, double cost);
 void usage_totals_add(usage_totals *t, usage_kind kind, const llm_usage *u, double cost);
 usage_stats usage_totals_total(const usage_totals *t);
 
+/* Render the account balance section, or why it couldn't be fetched. */
+void usage_balance_section(const llm_balance *balance, str unavailable, buf *out);
+
 /* Render the `/usage` markdown report for usage since this run started. */
 void usage_report(const usage_totals *t, const char *model, long context_tokens,
                   long context_window, buf *out);

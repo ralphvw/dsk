@@ -51,6 +51,9 @@ void ds_decoder_finish(ds_decoder *d);
 /* A readable message for a failed HTTP response, and what kind of failure it was. */
 llm_error ds_error_message(long status, str body, buf *out);
 
+/* Parse GET /user/balance. Exposed for tests. */
+bool ds_parse_balance(str body, llm_balance *out, buf *err);
+
 /* USD per million tokens. */
 typedef struct {
     double cache_hit, cache_miss, output;
