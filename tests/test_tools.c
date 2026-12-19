@@ -195,6 +195,8 @@ static void writing(void) {
     CHECK_STR(str_from(tool_plan_of(job)->verb), "Write");
     CHECK_EQ(tool_plan_of(job)->show, TOOL_SHOW_DIFF);
     CHECK_STR(buf_str(&tool_plan_of(job)->preview), "@@ -1 +1 @@\n-int x;\n+int y;\n");
+    CHECK_STR(str_from(tool_plan_of(job)->lang), "diff");
+    CHECK_STR(str_from(tool_result_of(job)->lang), "diff");
     CHECK_STR(buf_str(&tool_result_of(job)->summary), "+1 −1");
     tool_free(job);
 
@@ -212,6 +214,7 @@ static void editing(void) {
     CHECK_STR(
         buf_str(&tool_plan_of(job)->preview),
         "@@ -1,5 +1,5 @@\n def f():\n-    return 1\n+    return 2\n \n def g():\n     return 1\n");
+    CHECK_STR(str_from(tool_plan_of(job)->lang), "diff");
     bool done = false;
     tool_run(job, on_done, &done);
     loop_run(lp);

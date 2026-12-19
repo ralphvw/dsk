@@ -110,6 +110,20 @@ static void code_blocks(void) {
     CHECK_MD("```py\nunfinished", 40, "│ py|│ unfinished"); /* still streaming */
 }
 
+static void diff_colors(void) {
+    /* Fenced patches in markdown. */
+    render("```diff\n@@ -1,2 +1,2 @@\n context\n-old line\n+new line\n```", 40);
+    CHECK_EQ(style_of("-old line").fg, THEME_REMOVED);
+    CHECK_EQ(style_of("+new line").fg, THEME_ADDED);
+    CHECK(style_of("context").fg != THEME_REMOVED);
+    CHECK(style_of("context").fg != THEME_ADDED);
+
+    /* Tool previews and results render through md_render_code with lang "diff". */
+    md_render_code(S("@@ -1 +1 @@\n-return 1;\n+return 2;\n"), S("diff"), 40, &doc);
+    CHECK_EQ(style_of("-return 1;").fg, THEME_REMOVED);
+    CHECK_EQ(style_of("+return 2;").fg, THEME_ADDED);
+}
+
 static void tables(void) {
     CHECK_MD("| a | bb |\n|---|---|\n| 1 | 2 |", 40, "a  bb|─  ──|1  2");
     CHECK_MD("| left | right |\n|:--|--:|\n| x | 7 |", 40, "left  right|────  ─────|x         7");
@@ -270,6 +284,7 @@ int main(void) {
     RUN(lists);
     RUN(quotes_and_callouts);
     RUN(code_blocks);
+    RUN(diff_colors);
     RUN(tables);
     RUN(math);
     RUN(highlighting);

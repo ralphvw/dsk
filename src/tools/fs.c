@@ -348,6 +348,7 @@ static void diff_preview(tool_job *job, change *c) {
     diff_unified(buf_str(&c->before), buf_str(&c->after), DIFF_CONTEXT, &job->plan.preview,
                  &c->added, &c->removed);
     job->plan.show = TOOL_SHOW_DIFF;
+    snprintf(job->plan.lang, sizeof(job->plan.lang), "diff"); /* a patch, not the file's language */
 }
 
 static bool write_prepare(tool_job *job) {
