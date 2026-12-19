@@ -179,7 +179,19 @@ static void set_style(buf *out, style *cur, style want, bool truecolor) {
     *cur = want;
 }
 
+/* Mark the cursor's cell in the frame: inverted, like a block cursor, or underlined. */
+static void draw_cursor(screen *s) {
+    int x = s->cursor_x, y = s->cursor_y;
+    if (x < 0 || y < 0 || x >= s->cols || y >= s->rows) return;
+    cell *c = &s->back[(size_t)y * (size_t)s->cols + (size_t)x];
+    while (c->width == 0 && x > 0) /* the right half of a wide character */
+        c--, x--;
+    c->st.attr ^= s->cursor_dim ? ATTR_UNDERLINE : ATTR_REVERSE;
+}
+
 void screen_flush(screen *s, buf *out) {
+    bool drawn = s->cursor_visible && s->cursor_drawn;
+    if (drawn) draw_cursor(s);
     buf_puts(out, "\x1b[?2026h\x1b[?25l\x1b[0m"); /* synchronized update begins */
     if (s->full_redraw) buf_puts(out, "\x1b[2J");
     style cur = STYLE_DEFAULT;
@@ -198,7 +210,7 @@ void screen_flush(screen *s, buf *out) {
         }
     }
     buf_puts(out, "\x1b[0m");
-    if (s->cursor_visible)
+    if (s->cursor_visible && !drawn)
         buf_printf(out, "\x1b[%d;%dH\x1b[?25h", s->cursor_y + 1, s->cursor_x + 1);
     buf_puts(out, "\x1b[?2026l");
     cell *t = s->front;

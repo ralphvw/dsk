@@ -1010,6 +1010,7 @@ static bool handle_menu_key(app *a, const input_event *ev) {
 static void handle_event(app *a, const input_event *ev) {
     if (ev->kind == INPUT_FOCUS_IN || ev->kind == INPUT_FOCUS_OUT) {
         a->focused = ev->kind == INPUT_FOCUS_IN; /* in the background, the pulse rests */
+        a->scr.cursor_dim = !a->focused;
         return;
     }
     if (a->opts.debug_keys) {
@@ -1153,6 +1154,7 @@ int app_run(const app_options *opts) {
     editor_init(&a.ed);
     term_size sz = term_get_size();
     screen_init(&a.scr, sz.cols, sz.rows, term_get_caps()->truecolor);
+    a.scr.cursor_drawn = term_get_caps()->multiplexed;
 
     snprintf(a.model, sizeof(a.model), "%s", a.cfg->model);
     a.provider = llm_provider_for(a.model);

@@ -41,6 +41,10 @@ typedef struct {
     bool full_redraw;
     int cursor_x, cursor_y;
     bool cursor_visible;
+    /* Draw the cursor as a cell instead of showing the terminal's, for
+       multiplexers that would otherwise show theirs wherever cells change. */
+    bool cursor_drawn;
+    bool cursor_dim; /* the drawn cursor, while the terminal isn't focused */
 } screen;
 
 void screen_init(screen *s, int cols, int rows, bool truecolor);
@@ -52,6 +56,7 @@ void screen_clear(screen *s);
 void screen_put(screen *s, int x, int y, str grapheme, int width, style st);
 /* Draw text on one row, clipped at `max_x` (exclusive). Returns the x after the text. */
 int screen_text(screen *s, int x, int y, str text, style st, int max_x);
+/* Where the cursor goes once the frame is drawn, if it shows. */
 void screen_set_cursor(screen *s, int x, int y, bool visible);
 /* Nothing drawn at this cell in the frame being built (out of bounds counts as not blank). */
 bool screen_blank(const screen *s, int x, int y);

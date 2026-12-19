@@ -9,6 +9,9 @@ typedef struct {
 
 typedef struct {
     bool truecolor;
+    /* Inside tmux, screen or zellij, which redraw what we send with their own
+       cursor showing, unless our cursor stays hidden. */
+    bool multiplexed;
 } term_caps;
 
 /*

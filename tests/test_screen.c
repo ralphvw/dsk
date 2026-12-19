@@ -53,9 +53,46 @@ static void colors_fall_back_to_256(void) {
     screen_free(&s);
 }
 
+static void cursor_can_be_drawn(void) {
+    screen s;
+    screen_init(&s, 6, 1, true);
+    buf out = {0};
+    screen_clear(&s);
+    screen_text(&s, 0, 0, S("ab"), STYLE_DEFAULT, 6);
+    screen_set_cursor(&s, 2, 0, true);
+    screen_flush(&s, &out);
+    CHECK(contains(&out, "\x1b[1;3H\x1b[?25h")); /* the terminal's own */
+
+    s.cursor_drawn = true;
+    buf_clear(&out);
+    screen_clear(&s);
+    screen_text(&s, 0, 0, S("ab"), STYLE_DEFAULT, 6);
+    screen_set_cursor(&s, 1, 0, true);
+    screen_flush(&s, &out);
+    CHECK(!contains(&out, "?25h"));             /* never shown, so never seen elsewhere */
+    CHECK(contains(&out, "\x1b[1;2H\x1b[7mb")); /* the cell under it, inverted */
+
+    buf_clear(&out);
+    screen_clear(&s);
+    screen_text(&s, 0, 0, S("ab"), STYLE_DEFAULT, 6);
+    screen_set_cursor(&s, 1, 0, false);
+    screen_flush(&s, &out);
+    CHECK(contains(&out, "\x1b[1;2Hb")); /* hidden again: the cell goes back to plain */
+
+    buf_clear(&out);
+    screen_clear(&s);
+    screen_text(&s, 0, 0, S("日"), STYLE_DEFAULT, 6);
+    screen_set_cursor(&s, 1, 0, true); /* the right half of a wide character */
+    screen_flush(&s, &out);
+    CHECK(contains(&out, "\x1b[7m日"));
+    buf_free(&out);
+    screen_free(&s);
+}
+
 int main(void) {
     RUN(only_changes_are_written);
     RUN(wide_cells_keep_invariant);
     RUN(colors_fall_back_to_256);
+    RUN(cursor_can_be_drawn);
     return TEST_EXIT();
 }

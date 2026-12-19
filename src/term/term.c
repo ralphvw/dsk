@@ -70,6 +70,8 @@ static void detect_caps(void) {
                        env_has("TERM", "ghostty") || env_has("TERM_PROGRAM", "ghostty") ||
                        env_has("TERM_PROGRAM", "iTerm") || env_has("TERM_PROGRAM", "WezTerm") ||
                        env_has("TERM_PROGRAM", "vscode");
+    g_caps.multiplexed = getenv("TMUX") || getenv("STY") || getenv("ZELLIJ") ||
+                         env_has("TERM", "tmux") || env_has("TERM", "screen");
 }
 
 void term_close(void) {
