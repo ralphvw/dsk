@@ -94,6 +94,7 @@ typedef struct {
     row *rows;
     size_t nrows, caprows;
     int scroll; /* rows up from the bottom */
+    int total;  /* rows at the last draw: while scrolled up, new ones don't move the view */
     int page;   /* visible height, for paging */
     ask_prompt ask;
     bool motion; /* animate the working dot */
@@ -103,6 +104,7 @@ typedef struct {
 void transcript_init(transcript *t);
 void transcript_free(transcript *t);
 
+/* Add an entry at the bottom. A view scrolled up stays where it is. */
 entry *transcript_add(transcript *t, entry_kind kind, str text, uint64_t now);
 void transcript_drop_last(transcript *t);
 void transcript_clear(transcript *t);

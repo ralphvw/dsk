@@ -43,7 +43,6 @@ entry *transcript_add(transcript *t, entry_kind kind, str text, uint64_t now) {
     entry *e = &t->entries[t->n++];
     *e = (entry){.kind = kind, .born = now};
     buf_append_str(&e->text, text);
-    t->scroll = 0;
     return e;
 }
 
@@ -319,6 +318,8 @@ int transcript_draw(transcript *t, screen *s, int height, uint64_t now) {
         layout_entry(t, i, width, now);
     }
     int total = (int)t->nrows;
+    if (t->scroll > 0 && t->total > 0 && total > t->total) t->scroll += total - t->total;
+    t->total = total;
     t->scroll = CLAMP(t->scroll, 0, MAX(0, total - height));
     int first = total - height - t->scroll; /* top visible row; negative leaves space above */
     for (int i = MAX(first, 0); i < total; i++) {

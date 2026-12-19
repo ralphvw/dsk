@@ -145,6 +145,48 @@ static int letter_key(unsigned char final, unsigned mods, input_event *ev) {
     }
 }
 
+/* A mouse report: xterm's button byte, and the cell from 0. */
+static int mouse_event(input_event *ev, int b, int x, int y, bool release) {
+    if (b < 0 || x < 0 || y < 0) return SKIP;
+    unsigned mods = (b & 4 ? MOD_SHIFT : 0) | (b & 8 ? MOD_ALT : 0) | (b & 16 ? MOD_CTRL : 0);
+    int base = b & ~(4 | 8 | 16 | 32);
+    mouse_action act;
+    int button = base & 3;
+    if (base >= 128 || (base & 64 && button >= 2)) return SKIP; /* sideways and extra buttons */
+    if (base & 64)
+        act = button == 0 ? MOUSE_WHEEL_UP : MOUSE_WHEEL_DOWN;
+    else if (b & 32)
+        act = MOUSE_MOVE;
+    else if (release || button == 3) /* X10 has no button for a release */
+        act = MOUSE_RELEASE;
+    else
+        act = MOUSE_PRESS;
+    *ev = (input_event){.kind = INPUT_MOUSE,
+                        .mouse = act,
+                        .mods = mods,
+                        .x = x,
+                        .y = y,
+                        .button = button == 3 ? 0 : button};
+    return EVENT;
+}
+
+/* "ESC [ < b ; x ; y M" (press) or "... m" (release), cells counted from 1. */
+static int sgr_mouse(const unsigned char *p, size_t n, bool release, input_event *ev) {
+    int v[3] = {0};
+    int k = 0;
+    for (size_t j = 0; j < n; j++) {
+        if (p[j] >= '0' && p[j] <= '9') {
+            if (v[k] < 100000) v[k] = v[k] * 10 + (p[j] - '0');
+        } else if (p[j] == ';' && k < 2) {
+            k++;
+        } else {
+            return SKIP;
+        }
+    }
+    if (k != 2) return SKIP;
+    return mouse_event(ev, v[0], v[1] - 1, v[2] - 1, release);
+}
+
 static int decode_csi(input_decoder *d, const unsigned char *p, size_t n, bool flush,
                       input_event *ev, size_t *used) {
     size_t i = 2;
@@ -165,6 +207,17 @@ static int decode_csi(input_decoder *d, const unsigned char *p, size_t n, bool f
         return SKIP;
     }
     *used = i + 1;
+    if (i == 2 && final == 'M') { /* X10 mouse: ESC [ M, then three bytes offset by 32 */
+        if (n < 6) {
+            if (!flush) return NEED_MORE;
+            *used = n;
+            return SKIP;
+        }
+        *used = 6;
+        return mouse_event(ev, p[3] - 32, p[4] - 33, p[5] - 33, false);
+    }
+    if (p[2] == '<' && (final == 'M' || final == 'm'))
+        return sgr_mouse(p + 3, i - 3, final == 'm', ev);
 
     int params[4] = {0};
     int np = 0;
@@ -292,6 +345,17 @@ void input_describe(const input_event *ev, char *out, size_t size) {
     }
     if (ev->kind == INPUT_FOCUS_IN || ev->kind == INPUT_FOCUS_OUT) {
         snprintf(out, size, ev->kind == INPUT_FOCUS_IN ? "focus in" : "focus out");
+        return;
+    }
+    if (ev->kind == INPUT_MOUSE) {
+        static const char *const what[] = {"press", "release", "move", "wheel up", "wheel down"};
+        snprintf(out, size, "%s%s%s%s", ev->mods & MOD_CTRL ? "ctrl+" : "",
+                 ev->mods & MOD_ALT ? "alt+" : "", ev->mods & MOD_SHIFT ? "shift+" : "",
+                 what[ev->mouse]);
+        size_t k = strlen(out);
+        if (ev->mouse <= MOUSE_MOVE && k < size) snprintf(out + k, size - k, " %d", ev->button + 1);
+        k = strlen(out);
+        if (k < size) snprintf(out + k, size - k, " at %d,%d", ev->x, ev->y);
         return;
     }
     char name[16];

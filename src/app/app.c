@@ -28,6 +28,7 @@
 #define ESC_TIMEOUT_MS   25
 #define FRAME_FAST_MS    16  /* something is moving quickly */
 #define AUTO_FADE_MS     420 /* the status line's "auto" coming and going */
+#define WHEEL_ROWS       3   /* rows per notch of the mouse wheel */
 #define FRAME_CALM_MS    33  /* steady motion: thinking, a working tool */
 #define FRAME_AMBIENT_MS 50  /* only the background pulse */
 #define SPLASH_IN_MS     1100
@@ -488,7 +489,7 @@ static void show_help(app *a) {
                   "- `⏎` send, `⌥⏎` new line\n"
                   "- `⇧⇥` auto mode: edits and commands run without asking\n"
                   "- `esc` stop dsk, `⌃C` clear the input or quit\n"
-                  "- `PgUp` `PgDn` scroll\n"
+                  "- `PgUp` `PgDn` or the wheel scroll; hold `⇧` to select text\n"
                   "\n"
                   "Conversations are saved as you go: `dsk -c` carries on the last one here.\n");
     note(a, ENTRY_INFO, buf_str(&md));
@@ -953,6 +954,7 @@ static void clear_input(app *a) {
 static void submit(app *a) {
     str text = editor_text(&a->ed);
     if (!text.n) return;
+    a->tr.scroll = 0; /* what you send, and what comes of it, is at the bottom */
     const command *cmd;
     str name, args;
     if (command_parse(text, &cmd, &name, &args)) {
@@ -1046,6 +1048,11 @@ static void handle_event(app *a, const input_event *ev) {
     }
     if (a->opts.debug_keys) {
         handle_debug_key(a, ev);
+        return;
+    }
+    if (ev->kind == INPUT_MOUSE) { /* the wheel scrolls the conversation; clicks do nothing */
+        if (ev->mouse == MOUSE_WHEEL_UP) a->tr.scroll += WHEEL_ROWS;
+        if (ev->mouse == MOUSE_WHEEL_DOWN) a->tr.scroll = MAX(0, a->tr.scroll - WHEEL_ROWS);
         return;
     }
     if (ev->kind == INPUT_KEY && ev->key == KEY_TAB && ev->mods == MOD_SHIFT) {

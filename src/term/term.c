@@ -17,10 +17,14 @@
 #define DSK_ASAN 1
 #endif
 
-/* alt screen, no autowrap, hide cursor, bracketed paste, focus reports, kitty keys
-   (disambiguate), clear. The cursor's shape is left alone: it stays the user's own. */
-#define ENTER_SEQ "\x1b[?1049h\x1b[?7l\x1b[?25l\x1b[?2004h\x1b[?1004h\x1b[>1u\x1b[H\x1b[2J"
-#define LEAVE_SEQ "\x1b[<u\x1b[?1004l\x1b[?2004l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l"
+/* alt screen, no autowrap, hide cursor, bracketed paste, focus reports, mouse buttons and
+   wheel (SGR form), kitty keys (disambiguate), clear. The cursor's shape is left alone: it
+   stays the user's own. */
+#define ENTER_SEQ                                                                                  \
+    "\x1b[?1049h\x1b[?7l\x1b[?25l\x1b[?2004h\x1b[?1004h\x1b[?1000h\x1b[?1006h\x1b[>1u\x1b[H"       \
+    "\x1b[2J"
+#define LEAVE_SEQ                                                                                  \
+    "\x1b[<u\x1b[?1006l\x1b[?1000l\x1b[?1004l\x1b[?2004l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l"
 
 static struct termios g_orig;
 static volatile sig_atomic_t g_raw;

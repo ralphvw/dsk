@@ -95,6 +95,17 @@ static void bracketed_paste(void) {
     input_free(&d);
 }
 
+static void mouse_reports(void) {
+    CHECK_KEYS("\x1b[<64;20;10M\x1b[<65;1;1M", "wheel up at 19,9 wheel down at 0,0");
+    CHECK_KEYS("\x1b[<0;5;6M\x1b[<0;5;6m", "press 1 at 4,5 release 1 at 4,5");
+    CHECK_KEYS("\x1b[<16;3;3M\x1b[<32;4;3M", "ctrl+press 1 at 2,2 move 1 at 3,2");
+    CHECK_KEYS("\x1b[<66;3;3M\x1b[<64;3M\x1b[<6:4;1;1M", ""); /* sideways, short, bad */
+    CHECK_KEYS("\x1b[M`!!\x1b[Ma+*", "wheel up at 0,0 wheel down at 10,9"); /* X10 */
+    CHECK_KEYS("\x1b[M #$", "press 1 at 2,3");
+    CHECK_STR(str_from(decode("\x1b[M`", 4, false)), ""); /* waits for the rest */
+    CHECK_KEYS("\x1b[<64;20;10M\x1b[A", "wheel up at 19,9 up");
+}
+
 static void garbage_is_survivable(void) {
     CHECK_KEYS("\xFF\xFE", "\xEF\xBF\xBD \xEF\xBF\xBD");
     CHECK_KEYS("\x1b[999999999999~", "");
@@ -112,6 +123,7 @@ int main(void) {
     RUN(lone_escape_needs_flush);
     RUN(split_feeds);
     RUN(bracketed_paste);
+    RUN(mouse_reports);
     RUN(garbage_is_survivable);
     return TEST_EXIT();
 }

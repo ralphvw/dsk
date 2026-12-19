@@ -5,8 +5,9 @@
 #include "core/str.h"
 
 /*
- * Turns raw terminal bytes into key and paste events. Understands legacy
- * xterm sequences, the kitty keyboard protocol and bracketed paste. Pure: no
+ * Turns raw terminal bytes into key, paste and mouse events. Understands legacy
+ * xterm sequences, the kitty keyboard protocol, bracketed paste and mouse
+ * reports (SGR, and the older X10 form). Pure: no
  * I/O, so it can be unit tested and fuzzed.
  */
 
@@ -33,14 +34,24 @@ typedef enum {
 
 enum { MOD_SHIFT = 1, MOD_ALT = 2, MOD_CTRL = 4, MOD_SUPER = 8 };
 
-typedef enum { INPUT_KEY, INPUT_PASTE, INPUT_FOCUS_IN, INPUT_FOCUS_OUT } input_kind;
+typedef enum { INPUT_KEY, INPUT_PASTE, INPUT_FOCUS_IN, INPUT_FOCUS_OUT, INPUT_MOUSE } input_kind;
+
+typedef enum {
+    MOUSE_PRESS,
+    MOUSE_RELEASE,
+    MOUSE_MOVE,
+    MOUSE_WHEEL_UP,
+    MOUSE_WHEEL_DOWN
+} mouse_action;
 
 typedef struct {
     input_kind kind;
     key_code key;
-    uint32_t cp;   /* for KEY_CHAR: lowercase letter when Ctrl is held */
-    unsigned mods; /* MOD_* bits */
-    str text;      /* for INPUT_PASTE: valid until the next input_next() call */
+    uint32_t cp;        /* for KEY_CHAR: lowercase letter when Ctrl is held */
+    unsigned mods;      /* MOD_* bits */
+    str text;           /* for INPUT_PASTE: valid until the next input_next() call */
+    mouse_action mouse; /* for INPUT_MOUSE, with the cell (from 0) and button (0-2) */
+    int x, y, button;
 } input_event;
 
 typedef struct {
