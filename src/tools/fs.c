@@ -608,7 +608,7 @@ static void glob_run(tool_job *job) {
     }
     glob_ctx g = {.b = b};
     walk(b->base, glob_visit, &g);
-    qsort(g.items.items, g.items.n, sizeof(found), by_recent);
+    if (g.items.n) qsort(g.items.items, g.items.n, sizeof(found), by_recent);
     buf *out = &job->result.output;
     for (size_t i = 0; i < g.items.n && i < GLOB_MAX_RESULTS; i++)
         buf_printf(out, "%s\n", g.items.items[i].path);
