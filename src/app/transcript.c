@@ -322,7 +322,8 @@ int transcript_draw(transcript *t, screen *s, int height, uint64_t now) {
     t->total = total;
     t->scroll = CLAMP(t->scroll, 0, MAX(0, total - height));
     int first = total - height - t->scroll; /* top visible row; negative leaves space above */
-    for (int i = MAX(first, 0); i < total; i++) {
+    int last = MIN(total, first + height);  /* nothing past the bottom: the input bar is the edge */
+    for (int i = MAX(first, 0); i < last; i++) {
         const row *r = &t->rows[i];
         int y = i - first;
         if (r->mark.n) screen_text(s, UI_MARGIN, y, r->mark, r->mark_st, r->x);
