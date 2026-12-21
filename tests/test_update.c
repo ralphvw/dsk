@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static void compares_versions(void) {
@@ -52,13 +53,19 @@ static void caches_the_last_check(void) {
     CHECK_STR(str_from(tag), "v0.2.0");
     CHECK(checked > 0);
 
+    char path[PATH_MAX];
+    struct stat st;
+    snprintf(path, sizeof(path), "%s/dsk/update-check", dir);
+    CHECK(stat(path, &st) == 0 && (st.st_mode & 0777) == 0600);
+    snprintf(path, sizeof(path), "%s/dsk", dir);
+    CHECK(stat(path, &st) == 0 && (st.st_mode & 0777) == 0700);
+
     update_cache_write("");
     CHECK(update_cache_read(tag, sizeof(tag), &checked));
     CHECK_STR(str_from(tag), "");
     CHECK(checked > 0);
 
     unsetenv("XDG_CACHE_HOME");
-    char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/dsk/update-check", dir);
     unlink(path);
     snprintf(path, sizeof(path), "%s/dsk", dir);

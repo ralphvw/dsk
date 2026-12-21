@@ -68,7 +68,10 @@ void screen_put(screen *s, int x, int y, str g, int width, style st) {
         g = S(" ");
         width = 1;
     }
-    if (g.n == 0 || g.n > sizeof(((cell *)0)->ch)) g = S("\xEF\xBF\xBD");
+    if (g.n == 0 || g.n > sizeof(((cell *)0)->ch) || utf8_has_control(g)) {
+        g = S("\xEF\xBF\xBD");
+        width = 1;
+    }
 
     cell *row = s->back + (size_t)y * (size_t)s->cols;
     /* Keep the invariant: a wide cell is always followed by its continuation. */

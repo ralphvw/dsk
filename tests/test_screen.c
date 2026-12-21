@@ -117,11 +117,40 @@ static void copies_text_without_decoration(void) {
     screen_free(&s);
 }
 
+static void controls_never_reach_cells(void) {
+    screen s;
+    screen_init(&s, 20, 1, true);
+    screen_clear(&s);
+    CHECK_EQ(screen_text(&s, 0, 0, S("a\x1b[31mred\x1b]52;c;x\x07"), STYLE_DEFAULT, 20), 15);
+    buf copied = {0};
+    screen_copy_text(&s, 0, 0, 19, &copied);
+    CHECK_STR(buf_str(&copied), "a[31mred]52;c;x"); /* the controls themselves are gone */
+    buf_free(&copied);
+
+    /* even a raw screen_put can't smuggle an escape into a cell */
+    screen_put(&s, 5, 0, S("\x1b[2J"), 1, STYLE_DEFAULT);
+    CHECK_EQ(s.back[5].len, 3);
+    CHECK(memcmp(s.back[5].ch, "\xEF\xBF\xBD", 3) == 0);
+    screen_put(&s, 6, 0,
+               S("\xc2\x9b"
+                 "2J"),
+               1, STYLE_DEFAULT); /* C1 CSI */
+    CHECK(memcmp(s.back[6].ch, "\xEF\xBF\xBD", 3) == 0);
+    screen_put(&s, 7, 0,
+               S("a\x01"
+                 "b"),
+               1, STYLE_DEFAULT);
+    CHECK_EQ(s.back[7].len, 3);
+    CHECK(memcmp(s.back[7].ch, "\xEF\xBF\xBD", 3) == 0);
+    screen_free(&s);
+}
+
 int main(void) {
     RUN(only_changes_are_written);
     RUN(wide_cells_keep_invariant);
     RUN(colors_fall_back_to_256);
     RUN(cursor_can_be_drawn);
     RUN(copies_text_without_decoration);
+    RUN(controls_never_reach_cells);
     return TEST_EXIT();
 }

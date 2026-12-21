@@ -4,6 +4,7 @@
 
 #include <curl/curl.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -113,10 +114,15 @@ void update_cache_write(const char *tag) {
         return;
     }
     make_parents(path.data);
-    FILE *f = fopen(path.data, "w");
-    if (f) {
-        fprintf(f, "%lld %s\n", (long long)time(NULL), tag && *tag ? tag : "-");
-        fclose(f);
+    int fd = open(path.data, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        FILE *f = fdopen(fd, "w");
+        if (f) {
+            fprintf(f, "%lld %s\n", (long long)time(NULL), tag && *tag ? tag : "-");
+            fclose(f);
+        } else {
+            close(fd);
+        }
     }
     buf_free(&path);
 }

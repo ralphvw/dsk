@@ -1,6 +1,7 @@
 #include "app/headless.h"
 
 #include "agent/agent.h"
+#include "core/utf8.h"
 #include "session/session.h"
 
 #include <signal.h>
@@ -27,9 +28,17 @@ typedef struct {
     int exit_code;
 } run;
 
+/* Model and tool text never gets to send control sequences to the terminal. */
+static void write_safe(FILE *f, str text) {
+    buf clean = {0};
+    utf8_sanitize_terminal(text, &clean);
+    if (clean.len) fwrite(clean.data, 1, clean.len, f);
+    buf_free(&clean);
+}
+
 static void err_style(run *r, const char *sgr, str text) {
     if (r->color) fprintf(stderr, "\x1b[%sm", sgr);
-    fwrite(text.p, 1, text.n, stderr);
+    write_safe(stderr, text);
     if (r->color) fputs("\x1b[0m", stderr);
 }
 
@@ -88,7 +97,7 @@ static void on_event(const ag_event *ev, void *ud) {
         break;
     case AG_CONTENT:
         end_reasoning(r);
-        fwrite(ev->text.p, 1, ev->text.n, stdout);
+        write_safe(stdout, ev->text);
         fflush(stdout);
         if (ev->text.n) r->last_out = ev->text.p[ev->text.n - 1];
         break;
@@ -144,7 +153,9 @@ static void on_event(const ag_event *ev, void *ud) {
     case AG_ERROR:
         end_reasoning(r);
         end_line(r);
-        fprintf(stderr, "dsk: %.*s\n", (int)ev->text.n, ev->text.p);
+        fputs("dsk: ", stderr);
+        write_safe(stderr, ev->text);
+        fputc('\n', stderr);
         r->exit_code = 1;
         break;
     case AG_DONE:

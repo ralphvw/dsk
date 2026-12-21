@@ -240,7 +240,15 @@ static void on_timeout(loop *l, void *ud) {
     b->kill_timer = loop_timer(l, KILL_AFTER_MS, 0, on_kill, b);
 }
 
-/* The child's environment, built before fork: after it, only async-signal-safe calls. */
+static bool secret_env(const char *entry) {
+    static const char *const drop[] = {"DEEPSEEK_API_KEY=", "GITHUB_TOKEN=", "GH_TOKEN="};
+    for (size_t i = 0; i < ARRAY_LEN(drop); i++)
+        if (!strncmp(entry, drop[i], strlen(drop[i]))) return true;
+    return false;
+}
+
+/* The child's environment, built before fork: after it, only async-signal-safe calls.
+   dsk's own credentials never make it into commands. */
 static char **child_env(void) {
     static const char *const set[] = {"PAGER=cat", "GIT_PAGER=cat", "TERM=dumb",
                                       "GIT_TERMINAL_PROMPT=0"};
@@ -250,12 +258,12 @@ static char **child_env(void) {
     char **env = xcalloc(n + ARRAY_LEN(set) + 1, sizeof(char *));
     size_t k = 0;
     for (size_t i = 0; i < n; i++) {
-        bool replaced = false;
+        bool drop = secret_env(environ[i]);
         for (size_t j = 0; j < ARRAY_LEN(set); j++) {
             size_t len = (size_t)(strchr(set[j], '=') - set[j]) + 1;
-            if (!strncmp(environ[i], set[j], len)) replaced = true;
+            if (!strncmp(environ[i], set[j], len)) drop = true;
         }
-        if (!replaced) env[k++] = environ[i];
+        if (!drop) env[k++] = environ[i];
     }
     for (size_t j = 0; j < ARRAY_LEN(set); j++)
         env[k++] = (char *)set[j];

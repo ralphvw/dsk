@@ -72,6 +72,50 @@ static bool make_dirs(char *path) {
     return mkdir(path, 0700) == 0 || errno == EEXIST;
 }
 
+/* A session file or folder is ours, regular, and closed to other users. */
+static bool private_file(int fd, struct stat *st, buf *why) {
+    if (fstat(fd, st) != 0) {
+        if (why) buf_printf(why, "%s", strerror(errno));
+        return false;
+    }
+    const char *bad = NULL;
+    if (!S_ISREG(st->st_mode))
+        bad = "it isn't a regular file";
+    else if (st->st_uid != geteuid())
+        bad = "it isn't owned by you";
+    else if ((st->st_mode & 0077) != 0)
+        bad = "other users can access it; chmod 600 it";
+    if (bad) {
+        if (why) buf_puts(why, bad);
+        return false;
+    }
+    return true;
+}
+
+/* A folder that exists must be ours and private. A missing one is fine. */
+static bool private_dir(const char *path, buf *why) {
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        if (errno == ENOENT) return true;
+        if (why) buf_printf(why, "%s", strerror(errno));
+        return false;
+    }
+    const char *bad = NULL;
+    if (S_ISLNK(st.st_mode))
+        bad = "it's a symbolic link";
+    else if (!S_ISDIR(st.st_mode))
+        bad = "it isn't a directory";
+    else if (st.st_uid != geteuid())
+        bad = "it isn't owned by you";
+    else if ((st.st_mode & 0077) != 0)
+        bad = "other users can access it; chmod 700 it";
+    if (bad) {
+        if (why) buf_puts(why, bad);
+        return false;
+    }
+    return true;
+}
+
 static void new_id(char *out, size_t size) {
     time_t now = time(NULL);
     struct tm tm;
@@ -92,6 +136,10 @@ static void new_id(char *out, size_t size) {
 
 static void set_error(session *s, const char *what) {
     if (!s->error[0]) snprintf(s->error, sizeof(s->error), "%s: %s", what, strerror(errno));
+}
+
+static void set_error_msg(session *s, const char *msg) {
+    if (!s->error[0]) snprintf(s->error, sizeof(s->error), "%s", msg);
 }
 
 /* One writev so the record and its newline land together. */
@@ -142,11 +190,32 @@ static bool ensure_open(session *s) {
         set_error(s, "couldn't make the sessions folder");
         return false;
     }
-    s->fd = open(s->path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
-    if (s->fd < 0) {
-        set_error(s, "couldn't create the session file");
+    buf why = {0}, msg = {0};
+    if (!private_dir(s->dir, &why)) {
+        buf_printf(&msg, "the sessions folder isn't private: %.*s", (int)why.len, why.data);
+        set_error_msg(s, msg.data);
+        buf_free(&why);
+        buf_free(&msg);
         return false;
     }
+    int fd = open(s->path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        set_error(s, "couldn't create the session file");
+        buf_free(&why);
+        return false;
+    }
+    struct stat st;
+    if (!private_file(fd, &st, &why)) {
+        close(fd);
+        buf_printf(&msg, "the session file isn't private: %.*s", (int)why.len, why.data);
+        set_error_msg(s, msg.data);
+        buf_free(&why);
+        buf_free(&msg);
+        return false;
+    }
+    buf_free(&why);
+    buf_free(&msg);
+    s->fd = fd;
     write_header(s);
     return true;
 }
@@ -242,15 +311,31 @@ static bool parse_message(yyjson_val *o, llm_message *m) {
     return true;
 }
 
-static bool read_file(const char *path, size_t limit, buf *out) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return false;
+static bool read_file(const char *path, size_t limit, buf *out, struct stat *st_out, buf *why) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        if (why) {
+            if (errno == ELOOP)
+                buf_puts(why, "it's a symbolic link");
+            else
+                buf_printf(why, "%s", strerror(errno));
+        }
+        return false;
+    }
+    struct stat st;
+    if (!private_file(fd, &st, why)) {
+        close(fd);
+        return false;
+    }
+    if (st_out) *st_out = st;
     char chunk[16384];
     ssize_t n;
     while (out->len < limit && (n = read(fd, chunk, sizeof(chunk))) != 0) {
         if (n < 0) {
             if (errno == EINTR) continue;
+            int e = errno;
             close(fd);
+            if (why) buf_printf(why, "%s", strerror(e));
             return false;
         }
         buf_append(out, chunk, MIN((size_t)n, limit - out->len));
@@ -364,6 +449,14 @@ session *session_open(const char *cwd, const char *id, session_data *data, buf *
         buf_free(&dir);
         return NULL;
     }
+    buf why = {0};
+    if (!private_dir(dir.data, &why)) {
+        buf_printf(err, "the sessions folder isn't private: %.*s", (int)why.len, why.data);
+        buf_free(&why);
+        buf_free(&dir);
+        return NULL;
+    }
+    buf_free(&why);
     /* find it: the whole id, or the one id that starts this way */
     char found[40] = "";
     int matches = 0;
@@ -394,18 +487,34 @@ session *session_open(const char *cwd, const char *id, session_data *data, buf *
 
     session *s = alloc_session(cwd, NULL, found);
     buf text = {0};
-    if (!read_file(s->path, MAX_FILE, &text)) {
-        buf_printf(err, "couldn't read session %s: %s", found, strerror(errno));
+    struct stat st;
+    if (!read_file(s->path, MAX_FILE, &text, &st, &why)) {
+        buf_printf(err, "couldn't read session %s: %.*s", found, (int)why.len, why.data);
+        buf_free(&why);
         buf_free(&text);
         session_close(s);
         return NULL;
     }
+    buf_free(&why);
     session_parse(buf_str(&text), data);
     buf_free(&text);
     free(s->model);
     s->model = xstrndup(data->model, strlen(data->model));
-    s->fd = open(s->path, O_WRONLY | O_APPEND | O_CLOEXEC);
-    if (s->fd < 0) set_error(s, "couldn't open the session to add to it");
+    s->fd = open(s->path, O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW);
+    if (s->fd < 0) {
+        if (errno == ELOOP)
+            set_error_msg(s, "couldn't open the session to add to it: it's a symbolic link");
+        else
+            set_error(s, "couldn't open the session to add to it");
+    } else if (!private_file(s->fd, &st, &why)) {
+        buf msg = {0};
+        buf_printf(&msg, "couldn't add to the session: %.*s", (int)why.len, why.data);
+        close(s->fd);
+        s->fd = -1;
+        set_error_msg(s, msg.data);
+        buf_free(&msg);
+    }
+    buf_free(&why);
     return s;
 }
 
@@ -521,6 +630,13 @@ size_t session_list(const char *cwd, session_info **out) {
         buf_free(&dir);
         return 0;
     }
+    buf why = {0};
+    if (!private_dir(dir.data, &why)) {
+        buf_free(&why);
+        buf_free(&dir);
+        return 0;
+    }
+    buf_free(&why);
     session_info_vec found = {0};
     DIR *d = opendir(dir.data);
     for (struct dirent *e; d && (e = readdir(d));) {
@@ -530,7 +646,7 @@ size_t session_list(const char *cwd, session_info **out) {
         buf_printf(&path, "%s/%s", dir.data, e->d_name);
         struct stat st;
         buf head = {0};
-        if (stat(path.data, &st) == 0 && read_file(path.data, SCAN_BYTES, &head)) {
+        if (read_file(path.data, SCAN_BYTES, &head, &st, NULL)) {
             session_info info = {.updated = st.st_mtime};
             snprintf(info.id, sizeof(info.id), "%.*s", (int)stem, e->d_name);
             titler t = {&info, false};

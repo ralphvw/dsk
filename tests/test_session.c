@@ -153,6 +153,84 @@ static void lists_and_finds(void) {
     free(list);
 }
 
+static void refuses_unsafe_session_files(void) {
+    char dirpath[PATH_MAX + 64];
+    snprintf(dirpath, sizeof(dirpath), "%s/secure", home);
+    CHECK(mkdir(dirpath, 0700) == 0);
+
+    session *s = session_new(dirpath, "deepseek-flash");
+    llm_message h[] = {msg(LLM_SYSTEM, "sys"), msg(LLM_USER, "hello private")};
+    session_follow(s, h, 2);
+    CHECK(session_error(s) == NULL);
+    char id[40];
+    snprintf(id, sizeof(id), "%s", session_id(s));
+    session_close(s);
+    llm_message_free(&h[0]);
+    llm_message_free(&h[1]);
+
+    buf sdir = {0};
+    CHECK(session_dir(dirpath, &sdir));
+    buf path = {0};
+    buf_printf(&path, "%s/%s.jsonl", sdir.data, id);
+    buf err = {0};
+    session_data d;
+
+    /* a session file other users can read is refused and not listed */
+    CHECK(chmod(path.data, 0644) == 0);
+    s = session_open(dirpath, id, &d, &err);
+    CHECK(s == NULL);
+    CHECK(strstr(err.data, "other users can access it") != NULL);
+    session_data_free(&d);
+    buf_clear(&err);
+    session_info *list = NULL;
+    CHECK_EQ(session_list(dirpath, &list), 0);
+    free(list);
+    CHECK(chmod(path.data, 0600) == 0);
+
+    /* a symlink in place of a session is never followed */
+    buf target = {0};
+    buf_printf(&target, "%s/elsewhere.jsonl", home);
+    CHECK(rename(path.data, target.data) == 0);
+    CHECK(symlink(target.data, path.data) == 0);
+    s = session_open(dirpath, id, &d, &err);
+    CHECK(s == NULL);
+    CHECK(strstr(err.data, "symbolic link") != NULL);
+    session_data_free(&d);
+    buf_clear(&err);
+    list = NULL;
+    CHECK_EQ(session_list(dirpath, &list), 0);
+    free(list);
+    CHECK(unlink(path.data) == 0 && rename(target.data, path.data) == 0);
+
+    /* a sessions folder other users can enter is refused too */
+    CHECK(chmod(sdir.data, 0755) == 0);
+    s = session_open(dirpath, id, &d, &err);
+    CHECK(s == NULL);
+    CHECK(strstr(err.data, "isn't private") != NULL);
+    session_data_free(&d);
+    buf_clear(&err);
+    s = session_new(dirpath, "deepseek-flash");
+    llm_message h2[] = {msg(LLM_SYSTEM, "sys"), msg(LLM_USER, "won't save")};
+    session_follow(s, h2, 2);
+    CHECK(session_error(s) != NULL && strstr(session_error(s), "isn't private") != NULL);
+    session_close(s);
+    llm_message_free(&h2[0]);
+    llm_message_free(&h2[1]);
+    CHECK(chmod(sdir.data, 0700) == 0);
+
+    /* once private again, the session opens and can be added to */
+    s = session_open(dirpath, id, &d, &err);
+    CHECK(s != NULL);
+    CHECK(session_error(s) == NULL);
+    session_close(s);
+    session_data_free(&d);
+
+    buf_free(&target);
+    buf_free(&path);
+    buf_free(&sdir);
+    buf_free(&err);
+}
+
 static void ages(void) {
     char out[32];
     time_t now = 1797000000;
@@ -264,6 +342,7 @@ int main(void) {
 
     RUN(saves_and_loads);
     RUN(lists_and_finds);
+    RUN(refuses_unsafe_session_files);
     RUN(ages);
     RUN(parses_commands);
     RUN(restores_a_conversation);
