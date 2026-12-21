@@ -185,7 +185,8 @@ int headless_run(const dsk_config *cfg, const char *prompt, const headless_optio
     const llm_provider *provider = llm_provider_for(cfg->model);
     llm_config lc = config_provider(provider);
     if (!lc.api_key) {
-        fprintf(stderr, "dsk: set %s to your %s API key\n", provider->key_env, provider->label);
+        fprintf(stderr, "dsk: set %s to your %s API key, or run dsk to enter it\n",
+                provider->key_env, provider->label);
         return 1;
     }
     if (opts->resume.pick) {

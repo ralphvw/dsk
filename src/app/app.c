@@ -8,9 +8,11 @@
 #include "app/suggest.h"
 #include "app/tasks.h"
 #include "app/transcript.h"
+#include "app/update.h"
 #include "app/usage.h"
 #include "core/utf8.h"
 #include "loop/loop.h"
+#include "net/http.h"
 #include "render/markdown.h"
 #include "session/session.h"
 #include "term/clipboard.h"
@@ -45,6 +47,7 @@
 #define LIST_ROWS        8   /* the most a list above the input shows at once */
 #define SHOW_MAX         400 /* messages of a resumed conversation put back on screen */
 #define REVIEW_MAX_STEPS 40  /* read-only review may inspect several files */
+#define UPDATE_MAX_BODY  (64u * 1024u)
 
 typedef enum { MENU_NONE, MENU_RESUME, MENU_MODEL } menu_kind;
 
@@ -82,15 +85,23 @@ typedef struct {
     double spent; /* USD since dsk started */
     usage_totals usage;
     bool balance_pending;
+    http_client *update_http;
+    long update_status;
+    buf update_body;
+    char update_tag[32];
+    bool update_newer; /* a newer release was seen, show it until the first message */
+    bool update_seen;
     bool auto_mode;    /* tool calls run without asking */
     uint64_t auto_at;  /* when it last changed, for the status line's fade */
     bool auto_told;    /* what auto mode means has been said once */
+    bool key_prompt;   /* first run: asking for the API key before the conversation starts */
     int content_h;     /* rows the conversation had at the last frame */
     bool dragging;     /* the mouse button is down on the conversation */
     uint64_t click_at; /* the last click, to count double and triple ones */
     int click_x, click_y, clicks;
     char toast[64]; /* a word in the status line, like "Copied" */
     uint64_t toast_at;
+    bool toast_ok;  /* draw the toast in green, for good news */
     bool declined; /* the user said no: invite them to say what instead */
 
     picker slash; /* commands matching what's typed after a / */
@@ -109,6 +120,7 @@ typedef struct {
 static void request_frame(app *a, bool fast);
 static void request_suggestion(app *a);
 static void toast(app *a, const char *text);
+static void start_session(app *a);
 static void on_esc_timeout(loop *l, void *ud);
 static void on_agent(const ag_event *ev, void *ud);
 
@@ -137,6 +149,8 @@ typedef struct {
 } input_hint;
 
 static input_hint input_hint_for(const app *a) {
+    if (a->key_prompt)
+        return (input_hint){S("Paste your DeepSeek API key (hidden) · ⏎ save · esc skip"), false};
     if (a->tr.ask.active || a->menu_kind != MENU_NONE)
         return (input_hint){S("Choose above"), false};
     if (a->declined) return (input_hint){S("Tell dsk what to do instead"), false};
@@ -457,6 +471,63 @@ static void on_task(void *ud, const task *t, const llm_usage *usage, bool finish
     request_frame(a, true);
 }
 
+/* ---- release check -------------------------------------------------------- */
+
+static void on_update_status(http_request *r, long status, void *ud) {
+    UNUSED(r);
+    app *a = ud;
+    a->update_status = status;
+}
+
+static void on_update_data(http_request *r, const char *bytes, size_t n, void *ud) {
+    UNUSED(r);
+    app *a = ud;
+    if (a->update_body.len < UPDATE_MAX_BODY)
+        buf_append(&a->update_body, bytes, MIN(n, UPDATE_MAX_BODY - a->update_body.len));
+}
+
+static void on_update_done(http_request *r, const http_result *res, void *ud) {
+    UNUSED(r);
+    app *a = ud;
+    char tag[32] = "";
+    if (!res->error[0] && a->update_status == 200 &&
+        update_parse_tag(buf_str(&a->update_body), tag, sizeof(tag))) {
+        update_cache_write(tag);
+        a->update_newer = update_is_newer(tag, DSK_VERSION);
+        snprintf(a->update_tag, sizeof(a->update_tag), "%s", tag);
+    } else if (!res->error[0] && a->update_status == 404) {
+        update_cache_write(""); /* no releases yet (or no token for a private repo) */
+        a->update_newer = false;
+        a->update_tag[0] = '\0';
+    }
+    request_frame(a, true);
+}
+
+static void start_update_check(app *a) {
+    const char *off = getenv("DSK_NO_UPDATE_CHECK");
+    if (off && *off) return;
+    char cached[32] = "";
+    long long checked = 0;
+    if (update_cache_read(cached, sizeof(cached), &checked)) {
+        if (update_is_newer(cached, DSK_VERSION)) {
+            snprintf(a->update_tag, sizeof(a->update_tag), "%s", cached);
+            a->update_newer = true;
+        }
+        if ((long long)time(NULL) - checked < UPDATE_CHECK_TTL_S) return;
+    }
+    a->update_http = http_client_new(a->loop);
+    const char *headers[3] = {"Accept: application/vnd.github+json", NULL, NULL};
+    char auth[512];
+    const char *token = getenv("GITHUB_TOKEN");
+    if (!token || !*token) token = getenv("GH_TOKEN");
+    if (token && *token && strlen(token) < sizeof(auth) - 32) {
+        snprintf(auth, sizeof(auth), "Authorization: Bearer %s", token);
+        headers[1] = auth;
+    }
+    http_callbacks cb = {on_update_status, on_update_data, on_update_done};
+    http_get(a->update_http, UPDATE_API_URL, headers, &cb, a);
+}
+
 static void on_agent(const ag_event *ev, void *ud) {
     app *a = ud;
     uint64_t now = loop_now();
@@ -694,10 +765,15 @@ static void show_help(app *a) {
 
 static void answer(app *a, int choice);
 
-static void toast(app *a, const char *text) {
+static void toast_styled(app *a, const char *text, bool ok) {
     snprintf(a->toast, sizeof(a->toast), "%s", text);
     a->toast_at = loop_now();
+    a->toast_ok = ok;
 }
+
+static void toast(app *a, const char *text) { toast_styled(a, text, false); }
+
+static void toast_ok(app *a, const char *text) { toast_styled(a, text, true); }
 
 /* Put text on the clipboard, by a local tool or else by asking the terminal. */
 static void copy_text(app *a, str text, const char *what) {
@@ -1121,6 +1197,18 @@ static void draw_input(app *a, int y) {
         screen_set_cursor(s, x0, y, !asking);
         return;
     }
+    if (a->key_prompt) { /* never draw the key itself, only dots */
+        int shown = 0;
+        for (size_t i = 0; i < text.n && shown < field - 1;) {
+            int w;
+            i += utf8_grapheme(text, i, &w);
+            shown++;
+        }
+        for (int i = 0; i < shown; i++)
+            screen_put(s, x0 + i, y, S("•"), 1, STYLE_FG(THEME_TEXT));
+        screen_set_cursor(s, x0 + shown, y, true);
+        return;
+    }
     /* horizontal scroll so the cursor stays in view; newlines show as ↵ */
     int cur_col = 0, col = 0;
     for (size_t i = 0; i < text.n;) {
@@ -1159,7 +1247,9 @@ static void draw_status(app *a, int y) {
     int x = screen_text(s, MARGIN, y, str_from(a->model), dim, s->cols);
     if (a->cfg->thinking == LLM_THINK_OFF)
         x = screen_text(s, x, y, S(" · no thinking"), dim, s->cols);
-    if (!a->agent) x = screen_text(s, x, y, S(" · no api key"), STYLE_FG(THEME_ERROR), s->cols);
+    if (!a->agent)
+        x = screen_text(s, x, y, a->key_prompt ? S(" · API key needed") : S(" · no api key"),
+                        STYLE_FG(THEME_ERROR), s->cols);
     uint64_t now = loop_now();
     double k = a->auto_at ? ease_out_cubic(anim_progress(now, a->auto_at, AUTO_FADE_MS)) : 1.0;
     if (a->auto_mode || k < 1.0) { /* fades in to the accent, and out the same way */
@@ -1187,10 +1277,12 @@ static void draw_status(app *a, int y) {
     }
 
     char right[96];
+    bool hint_update = false;
     if (a->toast_at && now < a->toast_at + TOAST_MS) { /* "Copied", fading out at the end */
         double fade = anim_progress(now, a->toast_at + TOAST_MS - 400, 400);
         str t = str_from(a->toast);
-        uint32_t c = color_mix(THEME_ACCENT_HI, THEME_FAINT, ease_out_cubic(fade));
+        uint32_t base = a->toast_ok ? THEME_ADDED : THEME_ACCENT_HI;
+        uint32_t c = color_mix(base, THEME_FAINT, ease_out_cubic(fade));
         screen_text(s, s->cols - MARGIN - utf8_width(t), y, t, STYLE_FG(c), s->cols);
         return;
     }
@@ -1199,12 +1291,17 @@ static void draw_status(app *a, int y) {
     } else if (a->menu_kind != MENU_NONE) {
         snprintf(right, sizeof(right), "↑↓ choose   ⏎ %s   esc cancel",
                  a->menu_kind == MENU_MODEL ? "use" : "open");
+    } else if (a->key_prompt) {
+        snprintf(right, sizeof(right), "⏎ save   esc skip");
     } else if (slash_active(a)) {
         snprintf(right, sizeof(right), "⇥ complete   ⏎ run");
     } else if (busy(a)) {
         snprintf(right, sizeof(right), "esc to stop");
     } else if (tasks_running(a->tasks)) {
         snprintf(right, sizeof(right), "esc to cancel review");
+    } else if (a->update_newer && !a->update_seen) {
+        snprintf(right, sizeof(right), "dsk update → %s", a->update_tag);
+        hint_update = true;
     } else if (a->have_usage && (history_len(a) > 1 || a->spent > 0)) {
         char tok[32];
         fmt_tokens(a->agent ? agent_context(a->agent) : 0, tok, sizeof(tok));
@@ -1213,7 +1310,8 @@ static void draw_status(app *a, int y) {
         snprintf(right, sizeof(right), "/ commands   ⏎ send");
     }
     str r = str_from(right);
-    screen_text(s, s->cols - MARGIN - utf8_width(r), y, r, dim, s->cols);
+    screen_text(s, s->cols - MARGIN - utf8_width(r), y, r,
+                hint_update ? STYLE_FG(THEME_ACCENT_HI) : dim, s->cols);
 }
 
 static void draw_keys(app *a) {
@@ -1366,6 +1464,7 @@ static void clear_input(app *a) {
 static void submit(app *a) {
     str text = editor_text(&a->ed);
     if (!text.n) return;
+    a->update_seen = true; /* the release reminder has had its moment */
     a->tr.scroll = 0; /* what you send, and what comes of it, is at the bottom */
     const command *cmd;
     str name, args;
@@ -1470,6 +1569,130 @@ static bool handle_suggestion_key(app *a, const input_event *ev) {
     return true;
 }
 
+/* ---- first run: asking for the API key ------------------------------------ */
+
+/* Overwrite memory before freeing or clearing it: it may have held a key. */
+static void wipe_bytes(void *p, size_t n) {
+    volatile unsigned char *v = p;
+    while (p && n--)
+        *v++ = 0;
+}
+
+static void wipe_editor(editor *e) {
+    wipe_bytes(e->text.data, e->text.cap);
+    editor_clear(e);
+}
+
+static bool key_space(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+static bool key_chars_ok(str key) {
+    if (!key.n || key.n > 512) return false;
+    for (size_t i = 0; i < key.n; i++) {
+        unsigned char c = (unsigned char)key.p[i];
+        if (c <= 0x20 || c >= 0x7f) return false;
+    }
+    return true;
+}
+
+/* ⏎ pressed while asking for the key: save it, open the client, and carry on. */
+static void save_entered_key(app *a) {
+    str text = editor_text(&a->ed);
+    size_t from = 0, to = text.n;
+    while (from < to && key_space(text.p[from]))
+        from++;
+    while (to > from && key_space(text.p[to - 1]))
+        to--;
+    str key = str_sub(text, from, to);
+    if (!key.n) {
+        toast(a, "Enter your API key, or esc to skip");
+        request_frame(a, true);
+        return;
+    }
+    if (!key_chars_ok(key)) {
+        toast(a, "That doesn't look like an API key");
+        request_frame(a, true);
+        return;
+    }
+    buf entered = {0};
+    buf_append(&entered, key.p, key.n); /* outlives wiping the editor */
+    wipe_editor(&a->ed);
+    a->input_scroll = 0;
+    a->key_prompt = false;
+
+    const llm_provider *p = a->provider;
+    buf err = {0};
+    bool saved = config_save_key(p, entered.data, &err);
+    config_remember_key(p, entered.data);
+    buf why = {0};
+    bool opened = use_model(a, a->model, &why);
+    start_session(a); /* after the client exists, so a saved conversation is restored */
+    if (!saved)
+        notef(a, ENTRY_ERROR, "Couldn't save the API key: %s. It's used for this session only.",
+              err.data ? err.data : "unknown error");
+    else if (opened)
+        toast_ok(a, "✓ API key saved");
+    if (!opened) note(a, ENTRY_ERROR, buf_str(&why));
+    wipe_bytes(entered.data, entered.cap);
+    buf_free(&entered);
+    buf_free(&err);
+    buf_free(&why);
+    request_frame(a, true);
+}
+
+/* esc while asking for the key: carry on without one, as before. */
+static void skip_key_prompt(app *a) {
+    wipe_editor(&a->ed);
+    a->input_scroll = 0;
+    a->key_prompt = false;
+    start_session(a);
+    notef(a, ENTRY_NOTE, "No API key. Set %s, or run dsk again to enter one.",
+          a->provider ? a->provider->key_env : "DEEPSEEK_API_KEY");
+    request_frame(a, true);
+}
+
+/* Keys while dsk asks for the API key: edit as usual (the bar shows dots). */
+static void handle_key_prompt(app *a, const input_event *ev) {
+    if (ev->kind == INPUT_MOUSE || ev->kind == INPUT_FOCUS_IN || ev->kind == INPUT_FOCUS_OUT)
+        return;
+    if (ev->kind == INPUT_PASTE) {
+        editor_insert(&a->ed, ev->text);
+        request_frame(a, true);
+        return;
+    }
+    if (ev->kind != INPUT_KEY) return;
+    switch (ev->key) {
+    case KEY_ENTER:
+        if (!(ev->mods & (MOD_SHIFT | MOD_ALT))) save_entered_key(a);
+        return; /* a key has no newlines */
+    case KEY_ESCAPE: skip_key_prompt(a); return;
+    default: break;
+    }
+    if (ev->key == KEY_CHAR && ev->mods == MOD_CTRL) {
+        switch (ev->cp) {
+        case 'c':
+            if (!editor_empty(&a->ed))
+                wipe_editor(&a->ed);
+            else
+                loop_stop(a->loop);
+            request_frame(a, true);
+            return;
+        case 'v':
+            paste_clipboard(a);
+            request_frame(a, true);
+            return;
+        case 'l':
+            screen_invalidate(&a->scr);
+            request_frame(a, true);
+            return;
+        default: break;
+        }
+    }
+    editor_handle(&a->ed, ev);
+    request_frame(a, true);
+}
+
 static void handle_event(app *a, const input_event *ev) {
     if (ev->kind == INPUT_FOCUS_IN || ev->kind == INPUT_FOCUS_OUT) {
         a->focused = ev->kind == INPUT_FOCUS_IN; /* in the background, the pulse rests */
@@ -1478,6 +1701,10 @@ static void handle_event(app *a, const input_event *ev) {
     }
     if (a->opts.debug_keys) {
         handle_debug_key(a, ev);
+        return;
+    }
+    if (a->key_prompt) {
+        handle_key_prompt(a, ev);
         return;
     }
     if (ev->kind == INPUT_MOUSE) {
@@ -1652,15 +1879,21 @@ int app_run(const app_options *opts) {
     snprintf(a.model, sizeof(a.model), "%s", a.cfg->model);
     a.provider = llm_provider_for(a.model);
     buf why = {0};
-    use_model(&a, a.model, &why); /* without a key, dsk still opens; it says so when asked */
+    bool opened = use_model(&a, a.model, &why);
     buf_free(&why);
-    if (!a.opts.debug_keys) start_session(&a);
+    if (!a.opts.debug_keys) {
+        if (opened)
+            start_session(&a);
+        else
+            a.key_prompt = true; /* first run: ask for the key before the conversation */
+    }
 
     loop_watch(a.loop, term_input_fd(), LOOP_READ, on_stdin, &a);
     loop_on_signal(a.loop, SIGWINCH, on_resize, &a);
     loop_on_signal(a.loop, SIGTERM, on_quit_signal, &a);
     loop_on_signal(a.loop, SIGHUP, on_quit_signal, &a);
     loop_on_signal(a.loop, SIGINT, on_quit_signal, &a);
+    if (!a.opts.debug_keys) start_update_check(&a);
     request_frame(&a, true);
     loop_run(a.loop);
 
@@ -1672,6 +1905,8 @@ int app_run(const app_options *opts) {
     agent_free(a.agent); /* stops a running command before anything else goes */
     session_close(a.session);
     llm_close(a.client);
+    http_client_free(a.update_http);
+    buf_free(&a.update_body);
     loop_free(a.loop);
     transcript_free(&a.tr);
     picker_free(&a.slash);

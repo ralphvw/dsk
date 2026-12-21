@@ -4,6 +4,7 @@
 
 ```
 dsk [options] [-p prompt]
+dsk update
 ```
 
 | Option | |
@@ -69,17 +70,56 @@ this kind (where offered), `n` or `esc` no, `↑` `↓` and `⏎` to choose, `�
 - On a Mac dsk copies with `pbcopy`, on Linux with `wl-copy`, `xclip` or `xsel`. Over
   SSH it asks the terminal to (OSC 52).
 
+## API key
+
+The first time you run `dsk` interactively without `DEEPSEEK_API_KEY` set, it asks for
+your key. What you type stays hidden (the input shows dots) and the key is saved to
+`$XDG_CONFIG_HOME/dsk/config`, or `~/.config/dsk/config`, as a small `NAME=value` file:
+
+```
+DEEPSEEK_API_KEY=sk-...
+```
+
+The file is private: it is created with mode `0600` inside a `0700` directory, replaced
+atomically, and dsk refuses to read it if it is a symlink, owned by someone else, or
+accessible to other users. `DEEPSEEK_API_KEY` always takes precedence, so exporting it
+keeps the key out of the file entirely; a key entered during a run is only used for that
+run if saving it fails. Press `esc` at the prompt to skip it and use the environment
+variable instead. The key is never written to a conversation or shown on screen.
+
+Because the file holds a secret in plain text, it is only as private as your account:
+anything that can read your home directory or its backups can read the key. If that
+matters, leave the file unused and supply `DEEPSEEK_API_KEY` from your shell or a secret
+manager. Delete the line (or the file) to forget a saved key.
+
 ## Sessions
 
 Conversations are saved as you go, one file per conversation, under
 `~/.local/share/dsk/sessions/`, grouped by folder. `dsk -c` and `/resume` pick them up.
 
+## Updating
+
+dsk checks GitHub for a newer release at most once a day. When there is one, the status
+line shows `dsk update → vX.Y.Z` on launch, until you send your first message. Set
+`DSK_NO_UPDATE_CHECK` to anything to skip the check.
+
+`dsk update` checks the latest release and reruns the install script into the same prefix,
+so the binary has to live at `PREFIX/bin/dsk` (in a checkout, use `./install.sh`). To stay
+on the latest release tag, or install an older one, use the install script with
+`DSK_REF=vX.Y.Z`. `dsk --version` prints the installed version.
+
+Since the repository may be private, or GitHub's anonymous API is rate-limited, set
+`GITHUB_TOKEN` (or `GH_TOKEN`) so the check and the update can reach GitHub.
+
 ## Environment
 
 | Variable | |
 |---|---|
-| `DEEPSEEK_API_KEY` | Your API key. Required. |
+| `DEEPSEEK_API_KEY` | Your API key. If unset, dsk asks on first run and saves it in the config file. |
 | `DEEPSEEK_BASE_URL` | Another endpoint for the DeepSeek API. |
 | `DSK_MODEL` | The model to start with. |
 | `DSK_HOME` | Where sessions are kept, instead of `$XDG_DATA_HOME/dsk` or `~/.local/share/dsk`. |
+| `XDG_CONFIG_HOME` | Where the config file (`dsk/config`) is kept, instead of `~/.config`. |
 | `DSK_REDUCE_MOTION` | Set to anything for a calmer screen, without the background pulse. |
+| `DSK_NO_UPDATE_CHECK` | Set to anything to skip the release check and its status-line reminder. |
+| `GITHUB_TOKEN` | Optional GitHub token for the release check and `dsk update` (also `GH_TOKEN`). |

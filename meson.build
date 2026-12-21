@@ -60,9 +60,11 @@ core_src = files(
 lib_src = core_src + files(
   'src/agent/agent.c',
   'src/app/commands.c',
+  'src/app/config.c',
   'src/app/review.c',
   'src/app/suggest.c',
   'src/app/tasks.c',
+  'src/app/update.c',
   'src/app/usage.c',
   'src/llm/deepseek/balance.c',
   'src/llm/deepseek/client.c',
@@ -108,7 +110,7 @@ dsk_dep = declare_dependency(
 dsk_exe = executable('dsk',
   'src/main.c', 'src/app/app.c', 'src/app/picker.c', 'src/app/resume.c',
   'src/app/pulse.c',
-  'src/app/transcript.c', 'src/app/config.c', 'src/app/headless.c',
+  'src/app/transcript.c', 'src/app/headless.c',
   dependencies: dsk_dep,
   c_args: warnings,
   install: true,
@@ -124,7 +126,7 @@ executable('md-preview', 'tools/md_preview.c',
   c_args: warnings,
 )
 
-foreach t : ['core', 'input', 'editor', 'text', 'loop', 'screen', 'sse', 'llm', 'markdown', 'tools', 'session', 'suggest', 'review', 'usage']
+foreach t : ['core', 'input', 'editor', 'text', 'loop', 'screen', 'sse', 'llm', 'markdown', 'tools', 'session', 'config', 'suggest', 'review', 'usage', 'update']
   test(t, executable('test_' + t, 'tests/test_' + t + '.c',
     dependencies: dsk_dep,
     c_args: warnings,

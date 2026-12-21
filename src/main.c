@@ -1,6 +1,7 @@
 #include "app/app.h"
 #include "app/config.h"
 #include "app/headless.h"
+#include "app/update.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -8,6 +9,7 @@
 
 static void usage(FILE *f) {
     fputs("usage: dsk [options] [-p prompt]\n"
+          "       dsk update\n"
           "\n"
           "  -p, --print PROMPT  answer once and exit; '-' reads the prompt from stdin\n"
           "  -c, --continue      carry on the latest conversation in this folder\n"
@@ -19,9 +21,11 @@ static void usage(FILE *f) {
           "  -v, --verbose       with -p: show thinking and token usage on stderr\n"
           "      --keys          show how key presses decode, for debugging terminals\n"
           "      --version       print the version\n"
+          "      update          install the latest release from GitHub\n"
           "\n"
-          "environment: DEEPSEEK_API_KEY (required), DEEPSEEK_BASE_URL, DSK_MODEL,\n"
-          "             DSK_HOME (where sessions are kept), DSK_REDUCE_MOTION (calmer screen)\n",
+          "environment: DEEPSEEK_API_KEY (or enter it on first run), DEEPSEEK_BASE_URL,\n"
+          "             DSK_MODEL, DSK_HOME (where sessions are kept), DSK_REDUCE_MOTION\n"
+          "             (calmer screen), DSK_NO_UPDATE_CHECK (skip release checks)\n",
           f);
 }
 
@@ -30,6 +34,13 @@ static bool is(const char *arg, const char *s, const char *l) {
 }
 
 int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "update") == 0) {
+        if (argc > 2) {
+            fputs("dsk: update takes no arguments\n", stderr);
+            return 2;
+        }
+        return update_run(argv[0]);
+    }
     dsk_config cfg;
     config_load(&cfg);
     app_options opts = {0};
