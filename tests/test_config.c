@@ -55,7 +55,7 @@ static void writes_and_reads(void) {
     /* the file and its directory are private */
     struct stat st;
     CHECK(stat(path.data, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0600);
-    char dir[PATH_MAX + 32];
+    char dir[PATH_MAX + 64];
     snprintf(dir, sizeof(dir), "%s/dsk", cfg_root);
     CHECK(stat(dir, &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 0777) == 0700);
 
