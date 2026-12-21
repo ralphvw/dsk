@@ -104,6 +104,10 @@ class Mock(BaseHTTPRequestHandler):
                                             chunk({}, "stop", USAGE), "data: [DONE]\n\n"],
                     delay=0.4)
 
+    def scenario_escape(self, body):
+        self.stream([chunk({"content": "before \x1b[31mred\x1b]52;c;eA==\x07 after"}),
+                     chunk({}, "stop", USAGE), "data: [DONE]\n\n"])
+
     # ---- tools: the first request asks for a call, the second answers with what came back
 
     def ask_tool(self, name, args, reasoning="I should look."):
@@ -282,6 +286,8 @@ def main():
     run("keeps partial output when the stream is cut", "cut", ["-p", "x"], 1,
         out="half an ans\n", err=["ended early"])
     run("waits through keep-alives", "slow", ["-p", "x"], 0, out="patience\n")
+    run("strips terminal escapes from answers", "escape", ["-p", "x"], 0,
+        out="before \ufffd[31mred\ufffd]52;c;eA==\ufffd after\n")
     run("warns when the reply hits the length limit", "long", ["-p", "x"], 0, out="cut\n",
         err=["stopped early (length)"])
 

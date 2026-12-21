@@ -111,6 +111,32 @@ static void utf8_invalid(void) {
              3);
 }
 
+static void utf8_terminal_safety(void) {
+    CHECK(utf8_is_control(0x1b));
+    CHECK(utf8_is_control(0x01));
+    CHECK(utf8_is_control(0x7f));
+    CHECK(utf8_is_control(0x9b));
+    CHECK(!utf8_is_control('\n') && !utf8_is_control('\t'));
+    CHECK(!utf8_is_control('a'));
+    CHECK(utf8_has_control(S("a\x1b[31mred")));
+    CHECK(utf8_has_control(S("\xc2\x9b"
+                             "2J")));
+    CHECK(utf8_has_control(S("a\xFF"
+                             "b"))); /* invalid utf8 */
+    CHECK(!utf8_has_control(S("plain 日本 🐋")));
+
+    buf out = {0};
+    utf8_sanitize_terminal(S("a\x1b[31mred\x1b[0m\n\tb\xc2\x9b"), &out);
+    CHECK_STR(buf_str(&out), "a\xEF\xBF\xBD[31mred\xEF\xBF\xBD[0m\n\tb\xEF\xBF\xBD");
+    buf_clear(&out);
+    utf8_sanitize_terminal(S("ok 日本"), &out);
+    CHECK_STR(buf_str(&out), "ok 日本");
+    buf_clear(&out);
+    utf8_sanitize_terminal(S("bad\xFF"), &out);
+    CHECK_STR(buf_str(&out), "bad\xEF\xBF\xBD");
+    buf_free(&out);
+}
+
 int main(void) {
     RUN(arena_basics);
     RUN(buf_ops);
@@ -119,5 +145,6 @@ int main(void) {
     RUN(utf8_widths);
     RUN(utf8_clusters);
     RUN(utf8_invalid);
+    RUN(utf8_terminal_safety);
     return TEST_EXIT();
 }

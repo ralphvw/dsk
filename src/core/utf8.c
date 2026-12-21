@@ -125,3 +125,34 @@ void utf8_sanitize(str s, buf *out) {
     }
     buf_append(out, s.p + run, s.n - run);
 }
+
+bool utf8_is_control(uint32_t cp) {
+    return (cp < 0x20 && cp != '\n' && cp != '\t') || cp == 0x7f || (cp >= 0x80 && cp <= 0x9f);
+}
+
+/* Invalid bytes decode as U+FFFD with length 1; a valid U+FFFD is 3 bytes. */
+static bool invalid_byte(uint32_t cp, size_t k) {
+    return cp == UTF8_REPLACEMENT && k == 1;
+}
+
+bool utf8_has_control(str s) {
+    for (size_t i = 0; i < s.n;) {
+        uint32_t cp;
+        size_t k = utf8_decode(s.p + i, s.n - i, &cp);
+        if (invalid_byte(cp, k) || utf8_is_control(cp)) return true;
+        i += k;
+    }
+    return false;
+}
+
+void utf8_sanitize_terminal(str s, buf *out) {
+    for (size_t i = 0; i < s.n;) {
+        uint32_t cp;
+        size_t k = utf8_decode(s.p + i, s.n - i, &cp);
+        if (invalid_byte(cp, k) || utf8_is_control(cp))
+            buf_puts(out, "\xEF\xBF\xBD");
+        else
+            buf_append(out, s.p + i, k);
+        i += k;
+    }
+}

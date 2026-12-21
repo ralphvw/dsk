@@ -24,5 +24,11 @@ int utf8_width(str s);
 void utf8_sanitize(str s, buf *out);
 /* True if `s` is entirely valid UTF-8. */
 bool utf8_valid(str s);
+/* C0 controls other than \n and \t, DEL, and C1 controls: never safe to print. */
+bool utf8_is_control(uint32_t cp);
+/* True if `s` has invalid UTF-8 or any control character. */
+bool utf8_has_control(str s);
+/* Append `s`, replacing invalid bytes and control characters with U+FFFD. */
+void utf8_sanitize_terminal(str s, buf *out);
 
 #endif

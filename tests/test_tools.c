@@ -343,6 +343,20 @@ static void commands(void) {
     CHECK(contains(out(job), "not a tty"));
     tool_free(job);
 
+    /* dsk's credentials are kept out of commands */
+    setenv("DEEPSEEK_API_KEY", "sk-dsk-test-secret", 1);
+    setenv("GITHUB_TOKEN", "ghp_dsk-test-secret", 1);
+    setenv("GH_TOKEN", "ghp_dsk-test-secret", 1);
+    job = run("bash",
+              "{\"command\":\"printf '%s|%s|%s' \\\"$DEEPSEEK_API_KEY\\\" \\\"$GITHUB_TOKEN\\\" "
+              "\\\"$GH_TOKEN\\\"\"}");
+    CHECK_STR(out(job), "||\n\nExit code: 0");
+    CHECK(!contains(out(job), "secret"));
+    tool_free(job);
+    unsetenv("DEEPSEEK_API_KEY");
+    unsetenv("GITHUB_TOKEN");
+    unsetenv("GH_TOKEN");
+
     /* a cancelled command is gone, children included, and leaves no zombie */
     job = prepare("bash", "{\"command\":\"sleep 30 & sleep 30\"}");
     bool done = false;
