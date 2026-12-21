@@ -5,8 +5,10 @@ Needs pillow and pyte, e.g.:
 
     uv run --with pillow --with pyte tools/splash_gif.py docs/splash.gif
 
-A monospace font with braille patterns is required (fontconfig finds one).
-The binary defaults to build-release/dsk; pass --binary to use another.
+JetBrains Mono is used when fontconfig or the common install paths find it (or
+pass --font and --bold-font). Braille cells are drawn as dots directly, so any
+monospace font works as a fallback. The binary defaults to build-release/dsk;
+pass --binary to use another.
 """
 
 import argparse
@@ -158,30 +160,93 @@ def fc_match(pattern):
     return out if out and os.path.isfile(out) else None
 
 
-def has_braille(path):
-    font = ImageFont.truetype(path, 24)
-    return bytes(font.getmask("⣿")) != bytes(font.getmask("\U0010ffff"))
+def jetbrains_paths():
+    paths = []
+    for path, family in fc_fonts():
+        fam = family.lower()
+        name = os.path.basename(path).lower()
+        if "jetbrains" in fam and "mono" in fam and "italic" not in name and "oblique" not in name:
+            paths.append(path)
+    for candidate in (
+        Path.home() / "Library/Fonts/JetBrainsMonoNerdFont-Regular.ttf",
+        Path.home() / "Library/Fonts/JetBrainsMono-Regular.ttf",
+        Path("/Library/Fonts/JetBrainsMono-Regular.ttf"),
+        Path("/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf"),
+        Path("/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf"),
+        Path.home() / ".local/share/fonts/JetBrainsMono-Regular.ttf",
+    ):
+        if candidate.is_file():
+            paths.append(str(candidate))
+    return paths
 
 
-def pick_fonts():
-    regular = fc_match("monospace:charset=28ff") or fc_match(":charset=28ff")
-    if not regular or not has_braille(regular):
-        for candidate in (
-            Path.home() / "Library/Fonts/IosevkaTermNerdFont-Regular.ttf",
-            Path("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"),
-        ):
-            if candidate.is_file() and has_braille(candidate):
-                regular = str(candidate)
-                break
+def fc_fonts():
+    try:
+        out = subprocess.run(
+            ["fc-list", "-f", "%{file}\t%{family}\n"], capture_output=True, text=True, check=True
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return []
+    fonts = []
+    for line in out.splitlines():
+        path, _, family = line.partition("\t")
+        if path and os.path.isfile(path):
+            fonts.append((path, family))
+    return fonts
+
+
+def bold_variant(regular):
+    path = Path(regular)
+    for name in (path.name.replace("Regular", "Bold"), path.name.replace("regular", "bold")):
+        candidate = path.with_name(name)
+        if candidate.is_file():
+            return str(candidate)
+    return regular
+
+
+def pick_fonts(regular_arg, bold_arg):
+    if regular_arg:
+        if not os.path.isfile(regular_arg):
+            sys.exit(f"splash_gif.py: font not found: {regular_arg}")
+        return regular_arg, bold_arg or bold_variant(regular_arg)
+    candidates = jetbrains_paths()
+    regular = next((p for p in candidates if "regular" in os.path.basename(p).lower()), None)
+    if regular:
+        bold = bold_arg or next(
+            (p for p in candidates if "bold" in os.path.basename(p).lower()), bold_variant(regular)
+        )
+        return regular, bold
+    regular = fc_match("monospace") or fc_match(":charset=28ff")
     if not regular:
-        sys.exit("splash_gif.py: no monospace font with braille patterns found (try fc-list)")
-    bold = fc_match("monospace:charset=28ff:weight=bold") or regular
-    return regular, bold
+        sys.exit("splash_gif.py: no monospace font found (try --font)")
+    return regular, fc_match("monospace:weight=bold") or regular
 
 
-def render(frames, cols, rows, font_size):
-    regular, bold = pick_fonts()
-    scale = 2  # draw large, then downsample for smooth braille dots
+BRAILLE_DOTS = ((0x01, 0x08), (0x02, 0x10), (0x04, 0x20), (0x40, 0x80))
+
+
+def braille_bits(ch):
+    if len(ch) == 1 and 0x2800 <= ord(ch) <= 0x28FF:
+        return ord(ch) - 0x2800
+    return None
+
+
+def draw_braille(draw, x0, y0, cw, ch, bits, color):
+    if not bits:
+        return
+    radius = min(cw * 0.16, ch * 0.085)
+    xs = (x0 + cw * 0.25, x0 + cw * 0.75)
+    ys = [y0 + ch * (0.14 + 0.24 * row) for row in range(4)]
+    for row in range(4):
+        for col in range(2):
+            if bits & BRAILLE_DOTS[row][col]:
+                cx, cy = xs[col], ys[row]
+                draw.ellipse((cx - radius, cy - radius, cx + radius, cy + radius), fill=color)
+
+
+def render(frames, cols, rows, font_size, regular_arg, bold_arg):
+    regular, bold = pick_fonts(regular_arg, bold_arg)
+    scale = 2  # draw large, then downsample for smooth dots and edges
     font = ImageFont.truetype(regular, font_size * scale)
     bold_font = ImageFont.truetype(bold, font_size * scale)
     cell_w = int(round(font.getlength("M")))
@@ -202,12 +267,17 @@ def render(frames, cols, rows, font_size):
                         fill=bgc,
                     )
                 if ch and ch != " ":
-                    draw.text(
-                        (x * cell_w, y * cell_h),
-                        ch,
-                        font=bold_font if is_bold else font,
-                        fill=parse_color(fg, FG),
-                    )
+                    color = parse_color(fg, FG)
+                    bits = braille_bits(ch)
+                    if bits is not None:
+                        draw_braille(draw, x * cell_w, y * cell_h, cell_w, cell_h, bits, color)
+                    else:
+                        draw.text(
+                            (x * cell_w, y * cell_h),
+                            ch,
+                            font=bold_font if is_bold else font,
+                            fill=color,
+                        )
         images.append(img.resize((width, height), Image.LANCZOS))
     return images
 
@@ -237,13 +307,15 @@ def main():
     parser.add_argument("--cols", type=int, default=90)
     parser.add_argument("--rows", type=int, default=26)
     parser.add_argument("--duration", type=float, default=3.8)
-    parser.add_argument("--font-size", type=int, default=20)
+    parser.add_argument("--font-size", type=int, default=18)
+    parser.add_argument("--font", default=None, help="regular monospace font file")
+    parser.add_argument("--bold-font", default=None, help="bold monospace font file")
     args = parser.parse_args()
     if not os.path.isfile(args.binary):
         sys.exit(f"splash_gif.py: {args.binary} not found; build it first (./install.sh)")
 
     frames, fps = capture(args.binary, args.cols, args.rows, args.duration)
-    images = render(frames, args.cols, args.rows, args.font_size)
+    images = render(frames, args.cols, args.rows, args.font_size, args.font, args.bold_font)
     width, height = images[0].size
     palette = build_palette(images, width, height)
     quantized = [im.quantize(palette=palette, dither=Image.Dither.NONE) for im in images]
