@@ -12,13 +12,7 @@ Install (macOS or Linux):
 curl -fsSL https://raw.githubusercontent.com/ralphvw/dsk/main/install.sh | sh
 ```
 
-Or, from a checkout:
-
-```
-./install.sh
-```
-
-Run it — the first launch asks for your API key:
+Run it. The first launch asks for your [DeepSeek API key](https://platform.deepseek.com/api_keys):
 
 ```
 dsk
@@ -26,6 +20,6 @@ dsk
 
 Update with the same install command, or `dsk update`.
 
-Found some slop? Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) — or fork it and improve your own version.
+Found some slop? Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md), or fork it and improve your own version.
 
 Options, commands and keys are in [docs/usage.md](docs/usage.md).
