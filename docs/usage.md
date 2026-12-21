@@ -111,6 +111,21 @@ on the latest release tag, or install an older one, use the install script with
 Since the repository may be private, or GitHub's anonymous API is rate-limited, set
 `GITHUB_TOKEN` (or `GH_TOKEN`) so the check and the update can reach GitHub.
 
+## Security
+
+See [SECURITY.md](../SECURITY.md) for the full threat model and how to report a problem.
+
+- The saved API key, conversations and update cache are private (`0600` files in `0700`
+  directories). dsk refuses session files and folders that are symlinks, owned by someone
+  else, or accessible to other users.
+- `bash` commands run with your privileges; dsk asks before edits and commands unless
+  auto mode is on, and strips `DEEPSEEK_API_KEY`, `GITHUB_TOKEN` and `GH_TOKEN` from
+  their environment.
+- File contents, diffs and tool output are treated as untrusted data, not instructions.
+  Terminal control characters in model and tool output are sanitized before reaching
+  your terminal. Prompt injection is still possible: approval prompts, and keeping auto
+  mode off on untrusted code, are the real boundary.
+
 ## Environment
 
 | Variable | |
