@@ -215,10 +215,12 @@ def main():
     failures = 0
 
     def run(name, scenario, args, expect_code, out=None, err=None, key=KEY, stdin=None,
-            cwd=None, out_has=None, check=None):
+            cwd=None, out_has=None, check=None, config_home=None):
         nonlocal failures
         env = {"PATH": "/usr/bin:/bin", "DEEPSEEK_BASE_URL": f"{base}/{scenario}",
                "DSK_HOME": home}
+        if config_home:
+            env["XDG_CONFIG_HOME"] = config_home
         if key:
             env["DEEPSEEK_API_KEY"] = key
         p = subprocess.run([dsk, *args], input=stdin, capture_output=True, text=True,
@@ -257,6 +259,26 @@ def main():
     run("reports a bad key without retrying", "ok", ["-p", "x"], 1, out="",
         err=["API key", "401", "Authentication Fails"], key="wrong")
     run("needs a key", "ok", ["-p", "x"], 1, err=["DEEPSEEK_API_KEY"], key=None)
+
+    with tempfile.TemporaryDirectory() as cfg:
+        dsk_dir = os.path.join(cfg, "dsk")
+        config_file = os.path.join(dsk_dir, "config")
+
+        def put_config(text, mode=0o600):
+            os.makedirs(dsk_dir, exist_ok=True)
+            with open(config_file, "w") as f:
+                f.write(text)
+            os.chmod(config_file, mode)
+
+        put_config(f"DEEPSEEK_API_KEY={KEY}\n")
+        run("uses the key saved in the config file", "ok", ["-p", "from config"], 0,
+            out="You said: from config\n", key=None, config_home=cfg)
+        put_config("DEEPSEEK_API_KEY=wrong\n")
+        run("the environment key wins over the config file", "ok", ["-p", "from env"], 0,
+            out="You said: from env\n", config_home=cfg)
+        put_config(f"DEEPSEEK_API_KEY={KEY}\n", 0o644)
+        run("ignores a config file other users can read", "ok", ["-p", "x"], 1,
+            key=None, config_home=cfg, err=["DEEPSEEK_API_KEY"])
     run("keeps partial output when the stream is cut", "cut", ["-p", "x"], 1,
         out="half an ans\n", err=["ended early"])
     run("waits through keep-alives", "slow", ["-p", "x"], 0, out="patience\n")
