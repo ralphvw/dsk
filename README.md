@@ -23,3 +23,7 @@ Update with the same install command, or `dsk update`.
 Found some slop? Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md), or fork it and improve your own version.
 
 Options, commands and keys are in [docs/usage.md](docs/usage.md).
+
+## License
+
+MIT, see [LICENSE](LICENSE).
