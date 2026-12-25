@@ -1116,7 +1116,7 @@ static void open_menu(tab *t, menu_kind kind) {
         if (!t->menu.items.n)
             note(t, ENTRY_NOTE, S("There are no earlier conversations in this folder."));
     } else if (kind == MENU_SESSIONS) {
-        char title[128];
+        char title[112]; /* room for "N  " before pick_item's label */
         for (int i = 0; i < a->ntabs; i++) {
             const tab *o = a->tabs[i];
             pick_item *it = picker_add(&t->menu);
