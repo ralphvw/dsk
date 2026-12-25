@@ -61,6 +61,7 @@ lib_src = core_src + files(
   'src/agent/agent.c',
   'src/app/commands.c',
   'src/app/config.c',
+  'src/app/keymap.c',
   'src/app/review.c',
   'src/app/suggest.c',
   'src/app/tasks.c',

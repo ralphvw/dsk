@@ -39,10 +39,34 @@ static bool valid_value(str v) {
     return true;
 }
 
+static void load_key(const char *name, key_binding *binding) {
+    buf value = {0};
+    if (!config_file_read(name, &value)) {
+        buf_free(&value);
+        return;
+    }
+    key_binding parsed;
+    if (keymap_parse(buf_str(&value), &parsed)) {
+        *binding = parsed;
+    } else {
+        fprintf(stderr, "dsk: %s=%.*s in the config file isn't a key; keeping the default\n", name,
+                (int)value.len, value.data);
+    }
+    buf_free(&value);
+}
+
 void config_load(dsk_config *cfg) {
     *cfg = (dsk_config){.model = LLM_DEFAULT_MODEL, .thinking = LLM_THINK_DEFAULT, .motion = true};
     if (env("DSK_MODEL")) cfg->model = env("DSK_MODEL");
     if (env("DSK_REDUCE_MOTION")) cfg->motion = false;
+    cfg->key_new = (key_binding){.key = KEY_CHAR, .cp = 'o', .mods = MOD_CTRL};
+    cfg->key_next = (key_binding){.key = KEY_CHAR, .cp = 'n', .mods = MOD_ALT};
+    cfg->key_prev = (key_binding){.key = KEY_CHAR, .cp = 'p', .mods = MOD_ALT};
+    cfg->key_pick = (key_binding){.key = KEY_CHAR, .cp = 't', .mods = MOD_CTRL};
+    load_key("key_new", &cfg->key_new);
+    load_key("key_next", &cfg->key_next);
+    load_key("key_prev", &cfg->key_prev);
+    load_key("key_pick", &cfg->key_pick);
 }
 
 /* ---- the config file ---------------------------------------------------------- */

@@ -267,12 +267,14 @@ static void parses_commands(void) {
     CHECK(!command_parse(S("/ x"), &cmd, &name, &args));
     CHECK(!command_parse(S("what does /help do"), &cmd, &name, &args));
 
-    const command *found[8];
-    CHECK_EQ(commands_matching(S(""), found, 8), 8);
-    CHECK_EQ(commands_matching(S("c"), found, 8), 3); /* compact, copy, and clear for new */
-    CHECK(found[0]->id == CMD_NEW && found[1]->id == CMD_COMPACT && found[2]->id == CMD_COPY);
-    CHECK_EQ(commands_matching(S("mo"), found, 8), 1);
-    CHECK_EQ(commands_matching(S("zz"), found, 8), 0);
+    const command *found[16];
+    CHECK_EQ(commands_matching(S(""), found, 16), 12);
+    CHECK_EQ(commands_matching(S("c"), found, 16), 4); /* clear for new, close, compact, copy */
+    CHECK(found[0]->id == CMD_NEW && found[1]->id == CMD_CLOSE && found[2]->id == CMD_COMPACT &&
+          found[3]->id == CMD_COPY);
+    CHECK_EQ(commands_matching(S("mo"), found, 16), 1);
+    CHECK_EQ(commands_matching(S("sess"), found, 16), 1);
+    CHECK_EQ(commands_matching(S("zz"), found, 16), 0);
 }
 
 /* ---- restoring a conversation -------------------------------------------------- */

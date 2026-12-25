@@ -214,6 +214,64 @@ static void provider_uses_env_then_remembered_then_file(void) {
     buf_free(&err);
 }
 
+static void keymaps_parse_and_match(void) {
+    key_binding b;
+    CHECK(keymap_parse(S("ctrl+n"), &b));
+    input_event ev = {.kind = INPUT_KEY, .key = KEY_CHAR, .cp = 'n', .mods = MOD_CTRL};
+    CHECK(keymap_matches(&b, &ev));
+    ev.mods = 0;
+    CHECK(!keymap_matches(&b, &ev));
+    CHECK(keymap_parse(S("alt+left"), &b));
+    ev = (input_event){.kind = INPUT_KEY, .key = KEY_LEFT, .mods = MOD_ALT};
+    CHECK(keymap_matches(&b, &ev));
+    CHECK(keymap_parse(S("f5"), &b));
+    ev = (input_event){.kind = INPUT_KEY, .key = KEY_F1 + 4};
+    CHECK(keymap_matches(&b, &ev));
+    CHECK(keymap_parse(S("space"), &b));
+    ev = (input_event){.kind = INPUT_KEY, .key = KEY_CHAR, .cp = ' '};
+    CHECK(keymap_matches(&b, &ev));
+    CHECK(keymap_parse(S("none"), &b));
+    CHECK(!keymap_matches(&b, &ev));
+    CHECK(!keymap_parse(S("ctrl+bogus"), &b));
+    CHECK(!keymap_parse(S("f13"), &b));
+    CHECK(!keymap_parse(S(""), &b));
+    char out[32];
+    CHECK(keymap_parse(S("ctrl+shift+p"), &b));
+    keymap_describe(&b, out, sizeof(out));
+    CHECK_STR(str_from(out), "ctrl+shift+p");
+    CHECK(keymap_parse(S("alt+space"), &b));
+    keymap_describe(&b, out, sizeof(out));
+    CHECK_STR(str_from(out), "alt+space");
+}
+
+static void reads_shortcuts_from_config(void) {
+    buf path = config_path();
+    write_raw(path.data, "key_new=alt+n\nkey_next=f2\nkey_prev=none\nkey_pick=ctrl+shift+t\n",
+              0600);
+    dsk_config cfg;
+    config_load(&cfg);
+    input_event ev = {.kind = INPUT_KEY, .key = KEY_CHAR, .cp = 'n', .mods = MOD_ALT};
+    CHECK(keymap_matches(&cfg.key_new, &ev));
+    ev = (input_event){.kind = INPUT_KEY, .key = KEY_F1 + 1};
+    CHECK(keymap_matches(&cfg.key_next, &ev));
+    ev = (input_event){.kind = INPUT_KEY, .key = KEY_CHAR, .cp = 'p', .mods = MOD_CTRL};
+    CHECK(!keymap_matches(&cfg.key_prev, &ev));
+    ev = (input_event){.kind = INPUT_KEY, .key = KEY_CHAR, .cp = 't', .mods = MOD_CTRL | MOD_SHIFT};
+    CHECK(keymap_matches(&cfg.key_pick, &ev));
+
+    unlink(path.data);
+    config_load(&cfg);
+    ev = (input_event){.kind = INPUT_KEY, .key = KEY_CHAR, .cp = 'o', .mods = MOD_CTRL};
+    CHECK(keymap_matches(&cfg.key_new, &ev));
+    ev = (input_event){.kind = INPUT_KEY, .key = KEY_CHAR, .cp = 'n', .mods = MOD_ALT};
+    CHECK(keymap_matches(&cfg.key_next, &ev));
+    ev = (input_event){.kind = INPUT_KEY, .key = KEY_CHAR, .cp = 'p', .mods = MOD_ALT};
+    CHECK(keymap_matches(&cfg.key_prev, &ev));
+    ev = (input_event){.kind = INPUT_KEY, .key = KEY_CHAR, .cp = 't', .mods = MOD_CTRL};
+    CHECK(keymap_matches(&cfg.key_pick, &ev));
+    buf_free(&path);
+}
+
 int main(void) {
     char tmpl[] = "/tmp/dsk-config-XXXXXX";
     char *dir = mkdtemp(tmpl);
@@ -233,6 +291,8 @@ int main(void) {
     RUN(refuses_loose_files);
     RUN(finds_the_path);
     RUN(provider_uses_env_then_remembered_then_file);
+    RUN(keymaps_parse_and_match);
+    RUN(reads_shortcuts_from_config);
 
     char cmd[PATH_MAX + 128];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", real);

@@ -8,6 +8,8 @@ typedef enum {
     CMD_HELP,
     CMD_NEW,
     CMD_RESUME,
+    CMD_SESSIONS,
+    CMD_CLOSE,
     CMD_COMPACT,
     CMD_REVIEW,
     CMD_MODEL,
