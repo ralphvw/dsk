@@ -1,6 +1,7 @@
 #ifndef DSK_APP_CONFIG_H
 #define DSK_APP_CONFIG_H
 
+#include "app/keymap.h"
 #include "core/buf.h"
 #include "llm/llm.h"
 
@@ -9,6 +10,10 @@ typedef struct {
     const char *effort;    /* --effort */
     llm_thinking thinking; /* --no-think */
     bool motion;           /* ambient animation; off with DSK_REDUCE_MOTION */
+    key_binding key_new;   /* key_new in the config file */
+    key_binding key_next;  /* key_next */
+    key_binding key_prev;  /* key_prev */
+    key_binding key_pick;  /* key_pick */
 } dsk_config;
 
 /* Defaults, then the environment. Flags are applied on top by main(). */

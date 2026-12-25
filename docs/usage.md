@@ -28,8 +28,10 @@ Type `/` in dsk for a list; `⇥` completes, `⏎` runs.
 | Command | |
 |---|---|
 | `/help` | Keys and commands. |
-| `/new` (or `/clear`) | Start a fresh conversation. |
-| `/resume` | Pick up an earlier conversation from this folder. |
+| `/new` (or `/clear`) | Start a fresh conversation in a new session. |
+| `/resume` | Pick up an earlier conversation from this folder, in a new session unless it's already open. |
+| `/sessions` | Pick from the open sessions. |
+| `/close` | Close the current session. |
 | `/compact [focus]` | Summarize the conversation to free up context, keeping what `focus` names. dsk also does this by itself when the context is nearly full. |
 | `/review [base]` | Start a read-only background review of committed changes in `base...HEAD` (default `main`, uncommitted changes aren't included) and add the review to the conversation when it finishes. |
 | `/model [name]` | Switch models: pick from a list, or name one. |
@@ -48,6 +50,9 @@ Type `/` in dsk for a list; `⇥` completes, `⏎` runs.
 | `esc` | Stop dsk while it works; clear a selection; close a list. |
 | `⌃C` | Clear the input, stop dsk, or quit when there's nothing to stop. |
 | `⌃D` | Quit, when the input is empty. |
+| `⌃O` | New session. |
+| `⌥N` `⌥P` | Next, previous session. |
+| `⌃T` | Pick a session. |
 | `⇧⇥` | Auto mode on or off. |
 | `⌃V` | Paste from the clipboard (`⌘V` works too, through the terminal). |
 | `PgUp` `PgDn` | Scroll. |
@@ -60,6 +65,26 @@ Type `/` in dsk for a list; `⇥` completes, `⏎` runs.
 
 When dsk asks before an edit or a command: `y` yes, `a` yes and don't ask again for
 this kind (where offered), `n` or `esc` no, `↑` `↓` and `⏎` to choose, `⇧⇥` to switch to auto mode.
+
+The session keys can be changed in the [config file](#api-key):
+
+```
+key_new=ctrl+o
+key_next=alt+n
+key_prev=alt+p
+key_pick=ctrl+t
+```
+
+A key is a single character, `space`, `enter`, `tab`, `esc`, the arrows, `home`, `end`,
+`pgup`, `pgdn`, `insert`, `delete` or `f1`–`f12`, optionally prefixed with `ctrl+`,
+`alt+`, `shift+` or `super+` (for example `ctrl+shift+n`, `alt+p`, `f2`). Set one to
+`none` to unbind it.
+
+Inside tmux, keys tmux itself binds (its prefix combinations and `bind -n` keys) are
+taken by tmux before dsk ever sees them, so the two can't both react to the same key.
+The default next/previous keys use Alt so they don't collide with tmux's usual `C-n`
+and `C-p` window bindings; if your tmux config uses `C-t`, pick another `key_pick` in
+the config file, or use `/new`, `/sessions` and `/close` instead.
 
 ## Mouse and clipboard
 
@@ -96,6 +121,13 @@ manager. Delete the line (or the file) to forget a saved key.
 
 Conversations are saved as you go, one file per conversation, under
 `~/.local/share/dsk/sessions/`, grouped by folder. `dsk -c` and `/resume` pick them up.
+
+Several conversations can be open at once in the same window, like tmux windows. `/new`
+opens a fresh one and `/resume` opens an earlier one (or switches to it if it's already
+open). `⌥N` and `⌥P` cycle through them, `⌃T` or `/sessions` picks one, and `/close` closes
+the current session. Each session keeps its own draft, model, scrollback and background
+work, and the status line shows the open ones (`2*` is the current session, `•` a session
+that is working); switching sessions keeps the others running.
 
 ## Updating
 
