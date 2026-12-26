@@ -91,7 +91,8 @@ the config file, or use `/new`, `/sessions` and `/close` instead.
 
 `/tip` shows a tip for using dsk. When you've been idle for a few minutes, dsk also
 shows one in the status line now and then, using the session keys as you've bound them
-in the config file. Set `DSK_NO_TIPS` to anything to turn the status-line tips off.
+in the config file, and skips tips about things you've already used. Set `DSK_NO_TIPS`
+to anything to turn the status-line tips off.
 
 ## Mouse and clipboard
 
