@@ -28,6 +28,7 @@ Type `/` in dsk for a list; `⇥` completes, `⏎` runs.
 | Command | |
 |---|---|
 | `/help` | Keys and commands. |
+| `/tip` | A random tip for using dsk. |
 | `/new` (or `/clear`) | Start a fresh conversation in a new session. |
 | `/resume` | Pick up an earlier conversation from this folder, in a new session unless it's already open. |
 | `/sessions` | Pick from the open sessions. |

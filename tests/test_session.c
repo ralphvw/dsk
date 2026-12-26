@@ -258,6 +258,7 @@ static void parses_commands(void) {
     CHECK_STR(args, "keep the API notes");
     CHECK(command_parse(S("  /clear"), &cmd, &name, &args) && cmd && cmd->id == CMD_NEW);
     CHECK(command_parse(S("/exit"), &cmd, &name, &args) && cmd && cmd->id == CMD_QUIT);
+    CHECK(command_parse(S("/tip"), &cmd, &name, &args) && cmd && cmd->id == CMD_TIP);
     CHECK(command_parse(S("/frobnicate now"), &cmd, &name, &args) && cmd == NULL);
     CHECK_STR(name, "frobnicate");
     /* not commands: a path, a doubled slash, a lone slash, words */
@@ -268,7 +269,7 @@ static void parses_commands(void) {
     CHECK(!command_parse(S("what does /help do"), &cmd, &name, &args));
 
     const command *found[16];
-    CHECK_EQ(commands_matching(S(""), found, 16), 12);
+    CHECK_EQ(commands_matching(S(""), found, 16), 13);
     CHECK_EQ(commands_matching(S("c"), found, 16), 4); /* clear for new, close, compact, copy */
     CHECK(found[0]->id == CMD_NEW && found[1]->id == CMD_CLOSE && found[2]->id == CMD_COMPACT &&
           found[3]->id == CMD_COPY);

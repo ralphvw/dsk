@@ -6,6 +6,7 @@
 /* Slash commands: what can be typed after a / in the prompt. */
 typedef enum {
     CMD_HELP,
+    CMD_TIP,
     CMD_NEW,
     CMD_RESUME,
     CMD_SESSIONS,
