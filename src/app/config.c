@@ -56,9 +56,11 @@ static void load_key(const char *name, key_binding *binding) {
 }
 
 void config_load(dsk_config *cfg) {
-    *cfg = (dsk_config){.model = LLM_DEFAULT_MODEL, .thinking = LLM_THINK_DEFAULT, .motion = true};
+    *cfg = (dsk_config){
+        .model = LLM_DEFAULT_MODEL, .thinking = LLM_THINK_DEFAULT, .motion = true, .tips = true};
     if (env("DSK_MODEL")) cfg->model = env("DSK_MODEL");
     if (env("DSK_REDUCE_MOTION")) cfg->motion = false;
+    if (env("DSK_NO_TIPS")) cfg->tips = false;
     cfg->key_new = (key_binding){.key = KEY_CHAR, .cp = 'o', .mods = MOD_CTRL};
     cfg->key_next = (key_binding){.key = KEY_CHAR, .cp = 'n', .mods = MOD_ALT};
     cfg->key_prev = (key_binding){.key = KEY_CHAR, .cp = 'p', .mods = MOD_ALT};

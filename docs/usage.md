@@ -87,6 +87,12 @@ The default next/previous keys use Alt so they don't collide with tmux's usual `
 and `C-p` window bindings; if your tmux config uses `C-t`, pick another `key_pick` in
 the config file, or use `/new`, `/sessions` and `/close` instead.
 
+## Tips
+
+`/tip` shows a tip for using dsk. When you've been idle for a few minutes, dsk also
+shows one in the status line now and then, using the session keys as you've bound them
+in the config file. Set `DSK_NO_TIPS` to anything to turn the status-line tips off.
+
 ## Mouse and clipboard
 
 - The wheel scrolls the conversation.
@@ -169,5 +175,6 @@ See [SECURITY.md](../SECURITY.md) for the full threat model and how to report a 
 | `DSK_HOME` | Where sessions are kept, instead of `$XDG_DATA_HOME/dsk` or `~/.local/share/dsk`. |
 | `XDG_CONFIG_HOME` | Where the config file (`dsk/config`) is kept, instead of `~/.config`. |
 | `DSK_REDUCE_MOTION` | Set to anything for a calmer screen, without the background pulse. |
+| `DSK_NO_TIPS` | Set to anything to skip the status-line tips. |
 | `DSK_NO_UPDATE_CHECK` | Set to anything to skip the release check and its status-line reminder. |
 | `GITHUB_TOKEN` | Optional GitHub token for the release check and `dsk update` (also `GH_TOKEN`). |
