@@ -4,6 +4,7 @@
 
 static const command COMMANDS[] = {
     {CMD_HELP, "help", NULL, NULL, "keys and commands"},
+    {CMD_TIP, "tip", NULL, NULL, "show a tip for using dsk"},
     {CMD_NEW, "new", "clear", NULL, "start a fresh conversation in a new session"},
     {CMD_RESUME, "resume", NULL, NULL, "pick up an earlier conversation"},
     {CMD_SESSIONS, "sessions", NULL, NULL, "switch between open sessions"},

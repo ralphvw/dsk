@@ -8,6 +8,7 @@
 #include "app/review.h"
 #include "app/suggest.h"
 #include "app/tasks.h"
+#include "app/tips.h"
 #include "app/transcript.h"
 #include "app/update.h"
 #include "app/usage.h"
@@ -798,6 +799,17 @@ static void show_help(tab *t) {
     buf_free(&md);
 }
 
+static void show_tip(tab *t) {
+    char text[TIP_MAX];
+    uint32_t state = (uint32_t)loop_now();
+    long i = tip_pick(t->a->cfg, &state, -1);
+    if (i < 0 || !tip_format((size_t)i, t->a->cfg, text, sizeof(text))) {
+        note(t, ENTRY_NOTE, S("There's no tip to show right now."));
+        return;
+    }
+    notef(t, ENTRY_NOTE, "Tip: %s", text);
+}
+
 static void answer(tab *t, int choice);
 
 static void toast_styled(app *a, const char *text, bool ok) {
@@ -1269,6 +1281,7 @@ static void run_command(tab *t, const command *cmd, str name, str args) {
     snprintf(arg, sizeof(arg), "%.*s", (int)MIN(args.n, sizeof(arg) - 1), args.p);
     switch (cmd->id) {
     case CMD_HELP: show_help(t); break;
+    case CMD_TIP: show_tip(t); break;
     case CMD_USAGE: show_usage(t); break;
     case CMD_NEW: new_session(a); break;
     case CMD_CLOSE: close_current_tab(a); break;

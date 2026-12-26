@@ -65,6 +65,7 @@ lib_src = core_src + files(
   'src/app/review.c',
   'src/app/suggest.c',
   'src/app/tasks.c',
+  'src/app/tips.c',
   'src/app/update.c',
   'src/app/usage.c',
   'src/llm/deepseek/balance.c',
@@ -127,7 +128,7 @@ executable('md-preview', 'tools/md_preview.c',
   c_args: warnings,
 )
 
-foreach t : ['core', 'input', 'editor', 'text', 'loop', 'screen', 'sse', 'llm', 'markdown', 'tools', 'session', 'config', 'suggest', 'review', 'usage', 'update']
+foreach t : ['core', 'input', 'editor', 'text', 'loop', 'screen', 'sse', 'llm', 'markdown', 'tools', 'session', 'config', 'suggest', 'review', 'usage', 'update', 'tips']
   test(t, executable('test_' + t, 'tests/test_' + t + '.c',
     dependencies: dsk_dep,
     c_args: warnings,
