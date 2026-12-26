@@ -5,28 +5,29 @@
 typedef struct {
     const char *text; /* a %s for each key in `keys`, in TIP_KEY_* order */
     unsigned keys;
+    unsigned skip; /* TIP_USED_* flags that make the tip unnecessary */
 } tip;
 
 static const tip TIPS[] = {
-    {"%s opens a new session.", TIP_KEY_NEW},
-    {"%s and %s switch between open sessions.", TIP_KEY_NEXT | TIP_KEY_PREV},
-    {"%s picks an open session from a list.", TIP_KEY_PICK},
-    {"⇧⇥ turns auto mode on and off.", 0},
-    {"⇥ accepts the suggested prompt when the input is empty.", 0},
-    {"Type / to see every command; /help shows them too.", 0},
-    {"While dsk works, ⏎ queues your next message.", 0},
-    {"esc stops dsk while it's working.", 0},
-    {"Drag to select text; letting go copies it.", 0},
-    {"Double-click a word, or triple-click a line, to copy it.", 0},
-    {"PgUp and PgDn scroll the conversation; so does the wheel.", 0},
-    {"⌃L redraws the screen, ⌃V pastes from the clipboard.", 0},
-    {"/copy copies the last reply; /copy code, its last code block.", 0},
-    {"/compact summarizes the conversation to free up context.", 0},
-    {"/review reviews your committed changes in the background.", 0},
-    {"/model switches models, like deepseek-v4-pro.", 0},
-    {"/usage shows your balance and what this run has cost.", 0},
-    {"dsk -c carries on the last conversation in this folder.", 0},
-    {"dsk -r picks an earlier conversation to resume.", 0},
+    {"%s opens a new session.", TIP_KEY_NEW, TIP_USED_NEW},
+    {"%s and %s switch between open sessions.", TIP_KEY_NEXT | TIP_KEY_PREV, TIP_USED_SWITCH},
+    {"%s picks an open session from a list.", TIP_KEY_PICK, TIP_USED_SWITCH},
+    {"⇧⇥ turns auto mode on and off.", 0, TIP_USED_AUTO},
+    {"⇥ accepts the suggested prompt when the input is empty.", 0, TIP_USED_SUGGEST},
+    {"Type / to see every command; /help shows them too.", 0, TIP_USED_SLASH},
+    {"While dsk works, ⏎ queues your next message.", 0, 0},
+    {"esc stops dsk while it's working.", 0, 0},
+    {"Drag to select text; letting go copies it.", 0, 0},
+    {"Double-click a word, or triple-click a line, to copy it.", 0, 0},
+    {"PgUp and PgDn scroll the conversation; so does the wheel.", 0, 0},
+    {"⌃L redraws the screen, ⌃V pastes from the clipboard.", 0, 0},
+    {"/copy copies the last reply; /copy code, its last code block.", 0, TIP_USED_COPY},
+    {"/compact summarizes the conversation to free up context.", 0, 0},
+    {"/review reviews your committed changes in the background.", 0, 0},
+    {"/model switches models, like deepseek-v4-pro.", 0, 0},
+    {"/usage shows your balance and what this run has cost.", 0, 0},
+    {"dsk -c carries on the last conversation in this folder.", 0, 0},
+    {"dsk -r picks an earlier conversation to resume.", 0, 0},
 };
 
 static const unsigned KEY_ORDER[] = {TIP_KEY_NEW, TIP_KEY_NEXT, TIP_KEY_PREV, TIP_KEY_PICK};
@@ -53,11 +54,12 @@ static bool append(char *out, size_t size, size_t *at, const char *s, size_t n) 
     return true;
 }
 
-bool tip_format(size_t index, const dsk_config *cfg, char *out, size_t size) {
+bool tip_format(size_t index, const dsk_config *cfg, unsigned used, char *out, size_t size) {
     if (!cfg || !out || !size) return false;
     out[0] = '\0';
     if (index >= ARRAY_LEN(TIPS)) return false;
     const tip *t = &TIPS[index];
+    if (t->skip & used) return false;
     char keys[ARRAY_LEN(KEY_ORDER)][32];
     const char *args[ARRAY_LEN(KEY_ORDER)];
     size_t n = 0;
@@ -98,12 +100,12 @@ static uint32_t next_random(uint32_t *state) {
     return x;
 }
 
-long tip_pick(const dsk_config *cfg, uint32_t *state, long last) {
+long tip_pick(const dsk_config *cfg, unsigned used, uint32_t *state, long last) {
     size_t ok[ARRAY_LEN(TIPS)];
     size_t n = 0;
     for (size_t i = 0; i < ARRAY_LEN(TIPS); i++) {
         char text[TIP_MAX];
-        if (tip_format(i, cfg, text, sizeof(text))) ok[n++] = i;
+        if (tip_format(i, cfg, used, text, sizeof(text))) ok[n++] = i;
     }
     if (!n) return -1;
     size_t start = next_random(state) % n;

@@ -141,6 +141,7 @@ struct app {
     uint32_t tip_rng;
     long tip_last; /* the tip shown last, not to repeat it right away */
     loop_timer_id tip_timer;
+    unsigned tip_used; /* TIP_USED_*: features the user has already used */
 
     char keylog[32][64];
     size_t nkeys;
@@ -814,8 +815,8 @@ static void show_tip(tab *t) {
     app *a = t->a;
     char text[TIP_MAX];
     uint32_t state = a->tip_rng ^ (uint32_t)loop_now();
-    long i = tip_pick(a->cfg, &state, a->tip_last);
-    if (i < 0 || !tip_format((size_t)i, a->cfg, text, sizeof(text))) {
+    long i = tip_pick(a->cfg, a->tip_used, &state, a->tip_last);
+    if (i < 0 || !tip_format((size_t)i, a->cfg, a->tip_used, text, sizeof(text))) {
         note(t, ENTRY_NOTE, S("There's no tip to show right now."));
         return;
     }
@@ -863,6 +864,7 @@ static void copy_text(app *a, str text, const char *what) {
 
 /* /copy: the last reply as written (markdown), or the last code block in it. */
 static void copy_reply(tab *t, const char *arg) {
+    t->a->tip_used |= TIP_USED_COPY;
     const entry *e = NULL;
     for (size_t i = t->tr.entries.n; i-- > 0;)
         if (t->tr.entries.items[i].kind == ENTRY_ASSISTANT && t->tr.entries.items[i].text.len) {
@@ -950,6 +952,7 @@ static void handle_mouse(app *a, const input_event *ev) {
 /* Auto mode: edits and commands run without asking. Turning it on answers a pending prompt. */
 static void set_auto(tab *t, bool on) {
     if (t->auto_mode == on) return;
+    if (on) t->a->tip_used |= TIP_USED_AUTO;
     t->auto_mode = on;
     t->auto_at = loop_now();
     if (t->agent) agent_set_policy(t->agent, on ? AG_AUTO_ALLOW : AG_ASK_USER);
@@ -1046,6 +1049,7 @@ static int tab_index_for_session(const app *a, const char *id) {
 
 static void select_tab(app *a, int index) {
     if (!a->ntabs) return;
+    a->tip_used |= TIP_USED_SWITCH;
     index = ((index % a->ntabs) + a->ntabs) % a->ntabs;
     if (index != a->active) {
         a->active = index;
@@ -1074,6 +1078,7 @@ static void close_current_tab(app *a) {
 
 /* /new: a fresh conversation in its own session. */
 static tab *new_session(app *a) {
+    a->tip_used |= TIP_USED_NEW;
     tab *t = add_tab(a);
     if (!t) return NULL;
     buf why = {0};
@@ -1125,6 +1130,7 @@ static void open_menu(tab *t, menu_kind kind) {
     app *a = t->a;
     picker_clear(&t->menu);
     t->menu_kind = kind;
+    if (kind == MENU_RESUME || kind == MENU_SESSIONS) a->tip_used |= TIP_USED_SWITCH;
     if (kind == MENU_RESUME) {
         session_info *list;
         size_t n = session_list(".", &list);
@@ -1281,6 +1287,7 @@ static void start_review(tab *t, str arg) {
 
 static void run_command(tab *t, const command *cmd, str name, str args) {
     app *a = t->a;
+    a->tip_used |= TIP_USED_SLASH;
     if (!cmd) {
         notef(t, ENTRY_NOTE, "There's no /%.*s. Type / to see the commands.", (int)name.n, name.p);
         return;
@@ -1484,8 +1491,8 @@ static bool tip_eligible(app *a) {
 }
 
 static bool pick_tip(app *a) {
-    long i = tip_pick(a->cfg, &a->tip_rng, a->tip_last);
-    if (i < 0 || !tip_format((size_t)i, a->cfg, a->tip, sizeof(a->tip))) return false;
+    long i = tip_pick(a->cfg, a->tip_used, &a->tip_rng, a->tip_last);
+    if (i < 0 || !tip_format((size_t)i, a->cfg, a->tip_used, a->tip, sizeof(a->tip))) return false;
     a->tip_last = i;
     return true;
 }
@@ -1905,6 +1912,7 @@ static bool handle_suggestion_key(tab *t, const input_event *ev) {
     input_hint hint = input_hint_for(t);
     if (!hint.accept || !hint.text.n) return false;
     editor_insert(&t->ed, hint.text);
+    t->a->tip_used |= TIP_USED_SUGGEST;
     request_frame(t->a, true);
     return true;
 }
