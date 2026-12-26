@@ -10,6 +10,7 @@ typedef struct {
     const char *effort;    /* --effort */
     llm_thinking thinking; /* --no-think */
     bool motion;           /* ambient animation; off with DSK_REDUCE_MOTION */
+    bool tips;             /* status-line tips; off with DSK_NO_TIPS */
     key_binding key_new;   /* key_new in the config file */
     key_binding key_next;  /* key_next */
     key_binding key_prev;  /* key_prev */

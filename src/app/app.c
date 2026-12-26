@@ -36,13 +36,19 @@
 #include <unistd.h>
 
 #define ESC_TIMEOUT_MS   25
-#define FRAME_FAST_MS    16   /* something is moving quickly */
-#define AUTO_FADE_MS     420  /* the status line's "auto" coming and going */
-#define WHEEL_ROWS       3    /* rows per notch of the mouse wheel */
-#define CLICK_MS         400  /* a second click this soon on the same spot makes a double */
-#define TOAST_MS         1600 /* how long "Copied" stays in the status line */
-#define FRAME_CALM_MS    33   /* steady motion: thinking, a working tool */
-#define FRAME_AMBIENT_MS 50   /* only the background pulse */
+#define FRAME_FAST_MS    16           /* something is moving quickly */
+#define AUTO_FADE_MS     420          /* the status line's "auto" coming and going */
+#define WHEEL_ROWS       3            /* rows per notch of the mouse wheel */
+#define CLICK_MS         400          /* a second click this soon on the same spot makes a double */
+#define TOAST_MS         1600         /* how long "Copied" stays in the status line */
+#define TIP_FIRST_MS     45000        /* the first status-line tip, once dsk has settled */
+#define TIP_IDLE_MS      (3 * 60000)  /* then after this long without any input */
+#define TIP_EVERY_MS     (10 * 60000) /* and no more often than this while left alone */
+#define TIP_RETRY_MS     15000        /* busy or mid-prompt: look again soon */
+#define TIP_MS           7000         /* how long a tip stays up */
+#define TIP_FADE_MS      600          /* how long it takes to fade out at the end */
+#define FRAME_CALM_MS    33           /* steady motion: thinking, a working tool */
+#define FRAME_AMBIENT_MS 50           /* only the background pulse */
 #define SPLASH_IN_MS     1100
 #define SPLASH_OUT_MS    520
 #define MARGIN           UI_MARGIN
@@ -129,7 +135,12 @@ struct app {
     int click_x, click_y, clicks;
     char toast[64]; /* a word in the status line, like "Copied" */
     uint64_t toast_at;
-    bool toast_ok; /* draw the toast in green, for good news */
+    bool toast_ok;     /* draw the toast in green, for good news */
+    char tip[TIP_MAX]; /* a tip in the status line, or "" */
+    uint64_t tip_at;
+    uint32_t tip_rng;
+    long tip_last; /* the tip shown last, not to repeat it right away */
+    loop_timer_id tip_timer;
 
     char keylog[32][64];
     size_t nkeys;
@@ -800,13 +811,15 @@ static void show_help(tab *t) {
 }
 
 static void show_tip(tab *t) {
+    app *a = t->a;
     char text[TIP_MAX];
-    uint32_t state = (uint32_t)loop_now();
-    long i = tip_pick(t->a->cfg, &state, -1);
-    if (i < 0 || !tip_format((size_t)i, t->a->cfg, text, sizeof(text))) {
+    uint32_t state = a->tip_rng ^ (uint32_t)loop_now();
+    long i = tip_pick(a->cfg, &state, a->tip_last);
+    if (i < 0 || !tip_format((size_t)i, a->cfg, text, sizeof(text))) {
         note(t, ENTRY_NOTE, S("There's no tip to show right now."));
         return;
     }
+    a->tip_last = i;
     notef(t, ENTRY_NOTE, "Tip: %s", text);
 }
 
@@ -1459,6 +1472,89 @@ static void draw_input(tab *t, int y) {
     screen_set_cursor(s, x0 + cur_col - t->input_scroll, y, !asking);
 }
 
+/* ---- tips in the status line ---------------------------------------------- */
+
+static bool tip_eligible(app *a) {
+    tab *t = cur(a);
+    if (!t || !a->focused || a->opts.debug_keys || a->key_prompt) return false;
+    if (busy(t) || t->tr.ask.active || t->menu_kind != MENU_NONE) return false;
+    if (slash_active(t) || tasks_running(t->tasks)) return false;
+    if (a->update_newer && !a->update_seen) return false; /* the release reminder has the spot */
+    return !(a->toast_at && loop_now() < a->toast_at + TOAST_MS);
+}
+
+static bool pick_tip(app *a) {
+    long i = tip_pick(a->cfg, &a->tip_rng, a->tip_last);
+    if (i < 0 || !tip_format((size_t)i, a->cfg, a->tip, sizeof(a->tip))) return false;
+    a->tip_last = i;
+    return true;
+}
+
+static void on_tip_timer(loop *l, void *ud);
+
+static void tip_arm(app *a, uint64_t delay) {
+    if (a->tip_timer) loop_cancel(a->loop, a->tip_timer);
+    a->tip_timer = loop_timer(a->loop, delay, 0, on_tip_timer, a);
+}
+
+static void on_tip_timer(loop *l, void *ud) {
+    UNUSED(l);
+    app *a = ud;
+    a->tip_timer = 0;
+    if (a->tip[0]) { /* it has had its moment */
+        a->tip[0] = '\0';
+        a->tip_at = 0;
+        request_frame(a, true);
+        tip_arm(a, TIP_EVERY_MS);
+    } else if (!tip_eligible(a) || !pick_tip(a)) {
+        tip_arm(a, TIP_RETRY_MS);
+    } else {
+        a->tip_at = loop_now();
+        request_frame(a, true);
+        tip_arm(a, TIP_MS);
+    }
+}
+
+/* Any input dismisses a tip and pushes the next one out. */
+static void tip_reset(app *a) {
+    if (!a->cfg->tips || a->opts.debug_keys) return;
+    a->tip[0] = '\0';
+    a->tip_at = 0;
+    tip_arm(a, TIP_IDLE_MS);
+}
+
+/* `text` in at most `width` columns, ending with an ellipsis when it had to be cut. */
+static str clip_text(str text, int width, char *scratch, size_t size) {
+    if (utf8_width(text) <= width) return text;
+    size_t at = 0;
+    int col = 0;
+    for (size_t i = 0; i < text.n;) {
+        int w;
+        size_t k = utf8_grapheme(text, i, &w);
+        if (!k || col + w > width - 1 || at + k + sizeof("…") > size) break;
+        memcpy(scratch + at, text.p + i, k);
+        at += k;
+        col += w;
+        i += k;
+    }
+    memcpy(scratch + at, "…", sizeof("…")); /* with its NUL */
+    return str_make(scratch, at + sizeof("…") - 1);
+}
+
+static void draw_status_tip(tab *t, int y, int left, uint64_t now) {
+    app *a = t->a;
+    screen *s = &a->scr;
+    char line[TIP_MAX + 8];
+    snprintf(line, sizeof(line), "tip: %s", a->tip);
+    int room = s->cols - MARGIN - left - 2;
+    if (room < 12) return; /* no room beside the status text */
+    char cut[TIP_MAX + 8];
+    str msg = clip_text(str_from(line), room, cut, sizeof(cut));
+    double fade = anim_progress(now, a->tip_at + TIP_MS - TIP_FADE_MS, TIP_FADE_MS);
+    uint32_t c = color_mix(THEME_SECONDARY, THEME_FAINT, ease_out_cubic(fade));
+    screen_text(s, s->cols - MARGIN - utf8_width(msg), y, msg, STYLE_FG(c), s->cols);
+}
+
 static void draw_status(tab *t, int y) {
     app *a = t->a;
     screen *s = &a->scr;
@@ -1540,6 +1636,9 @@ static void draw_status(tab *t, int y) {
     } else if (a->update_newer && !a->update_seen) {
         snprintf(right, sizeof(right), "dsk update → %s", a->update_tag);
         hint_update = true;
+    } else if (a->tip[0] && a->tip_at && now < a->tip_at + TIP_MS) {
+        draw_status_tip(t, y, x, now);
+        return;
     } else if (t->have_usage && (history_len(t) > 1 || a->spent > 0)) {
         char tok[32];
         fmt_tokens(t->agent ? agent_context(t->agent) : 0, tok, sizeof(tok));
@@ -1964,6 +2063,7 @@ static bool handle_session_key(app *a, const input_event *ev) {
 }
 
 static void handle_event(app *a, const input_event *ev) {
+    if (ev->kind == INPUT_KEY || ev->kind == INPUT_PASTE) tip_reset(a);
     if (ev->kind == INPUT_FOCUS_IN || ev->kind == INPUT_FOCUS_OUT) {
         a->focused = ev->kind == INPUT_FOCUS_IN; /* in the background, the pulse rests */
         a->scr.cursor_dim = !a->focused;
@@ -2133,6 +2233,8 @@ int app_run(const app_options *opts) {
     a.cfg = opts->config;
     a.loop = loop_new();
     a.focused = true;
+    a.tip_last = -1;
+    a.tip_rng = (uint32_t)time(NULL) ^ (uint32_t)getpid();
     pulse_init(&a.pulse, loop_now());
     input_init(&a.in);
     term_size sz = term_get_size();
@@ -2156,6 +2258,7 @@ int app_run(const app_options *opts) {
     loop_on_signal(a.loop, SIGHUP, on_quit_signal, &a);
     loop_on_signal(a.loop, SIGINT, on_quit_signal, &a);
     if (!a.opts.debug_keys) start_update_check(&a);
+    if (!a.opts.debug_keys && a.cfg->tips) tip_arm(&a, TIP_FIRST_MS);
     request_frame(&a, true);
     loop_run(a.loop);
 

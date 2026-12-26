@@ -269,6 +269,12 @@ static void reads_shortcuts_from_config(void) {
     CHECK(keymap_matches(&cfg.key_prev, &ev));
     ev = (input_event){.kind = INPUT_KEY, .key = KEY_CHAR, .cp = 't', .mods = MOD_CTRL};
     CHECK(keymap_matches(&cfg.key_pick, &ev));
+
+    CHECK(cfg.tips);
+    setenv("DSK_NO_TIPS", "1", 1);
+    config_load(&cfg);
+    CHECK(!cfg.tips);
+    unsetenv("DSK_NO_TIPS");
     buf_free(&path);
 }
 
