@@ -166,9 +166,16 @@ static void compact(loop *l) {
     l->timers.n = j;
 }
 
+static int timer_order(const void *pa, const void *pb) {
+    const timer *a = pa, *b = pb;
+    if (a->due != b->due) return a->due < b->due ? -1 : 1;
+    return a->id < b->id ? -1 : (a->id > b->id);
+}
+
 static void run_timers(loop *l) {
     uint64_t now = loop_now();
     size_t n = l->timers.n; /* timers added by callbacks wait for the next pass */
+    if (n > 1) qsort(l->timers.items, n, sizeof(timer), timer_order);
     for (size_t i = 0; i < n && l->running; i++) {
         timer *t = &l->timers.items[i];
         if (!t->live || t->due > now) continue;
