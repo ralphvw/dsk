@@ -19,7 +19,7 @@ meson setup build && meson compile -C build
 meson test -C build
 ```
 
-It needs a C compiler, `libcurl` headers, meson, ninja and python3 (for the end-to-end and docs tests). CI runs the suite on Linux; see `.github/workflows/tests.yml` for the exact packages.
+It needs a C compiler, `libcurl` headers, meson, ninja and python3 (for the end-to-end and docs tests). CI runs the suite on Linux and macOS; see `.github/workflows/tests.yml` for the exact packages.
 
 For sanitizers, set up a second build directory:
 

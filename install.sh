@@ -32,7 +32,7 @@ environment:
   DSK_REF           branch, tag or commit to install (default: latest release,
                     or main if there are no releases yet)
   DSK_TARBALL_URL   download this source tarball instead of from GitHub
-  GITHUB_TOKEN      token for downloading from a private repository
+  GITHUB_TOKEN      optional GitHub token for API rate limits (also GH_TOKEN)
 EOF
 }
 
@@ -324,7 +324,7 @@ download() {
 }
 
 # The latest published release tag, empty when there are none (or the repo is
-# unreachable). Uses the API so it works for private repositories with a token.
+# unreachable). Uses the API; a GITHUB_TOKEN raises its rate limit.
 latest_release() {
     token=${GITHUB_TOKEN:-${GH_TOKEN:-}}
     api="https://api.github.com/repos/$repo/releases/latest"
@@ -378,7 +378,7 @@ else
     src_dir="$tmpdir/src"
     mkdir -p "$src_dir"
     if ! download "$url" "$tar_file"; then
-        die "couldn't download $url (private repository? set GITHUB_TOKEN)"
+        die "couldn't download $url (set GITHUB_TOKEN if GitHub rate-limits the request)"
     fi
     tar -xzf "$tar_file" -C "$src_dir" --strip-components=1 ||
         die "couldn't unpack $url"

@@ -148,8 +148,8 @@ so the binary has to live at `PREFIX/bin/dsk` (in a checkout, use `./install.sh`
 on the latest release tag, or install an older one, use the install script with
 `DSK_REF=vX.Y.Z`. `dsk --version` prints the installed version.
 
-Since the repository may be private, or GitHub's anonymous API is rate-limited, set
-`GITHUB_TOKEN` (or `GH_TOKEN`) so the check and the update can reach GitHub.
+GitHub's anonymous API is rate-limited, so set `GITHUB_TOKEN` (or `GH_TOKEN`) if the
+check or the update can't reach GitHub.
 
 ## Security
 
