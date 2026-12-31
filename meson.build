@@ -48,7 +48,11 @@ third_party_lib = static_library('third_party',
 )
 
 m_dep = cc.find_library('m', required: false)
-curl_dep = dependency('libcurl', version: '>=7.66')
+curl_dep = dependency('libcurl', version: '>=7.66', required: false)
+if not curl_dep.found()
+  # macOS ships libcurl with the SDK and no pkg-config file.
+  curl_dep = cc.find_library('curl', has_headers: ['curl/curl.h'], required: true)
+endif
 src_inc = include_directories('src')
 
 core_src = files(
